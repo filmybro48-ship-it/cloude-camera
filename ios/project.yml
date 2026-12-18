@@ -1,0 +1,38 @@
+name: LensLink
+options:
+  bundleIdPrefix: app.lenslink
+  deploymentTarget:
+    iOS: "17.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+targets:
+  LensLink:
+    type: application
+    platform: iOS
+    sources:
+      - LensLink
+    info:
+      path: LensLink/Info.plist
+      properties:
+        CFBundleDisplayName: LensLink
+        UILaunchScreen: {}
+        UIRequiresFullScreen: true
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+          - UIInterfaceOrientationPortrait
+        NSCameraUsageDescription: LensLink streams your camera to your PC.
+        NSMicrophoneUsageDescription: LensLink can stream microphone audio to your PC.
+        NSLocalNetworkUsageDescription: LensLink streams video to your PC over your local network.
+        NSPhotoLibraryUsageDescription: Pick a background image for background replacement.
+        NSBonjourServices:
+          - _lenslink._tcp
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.lenslink.camera
+        GENERATE_INFOPLIST_FILE: NO
+        TARGETED_DEVICE_FAMILY: "1"

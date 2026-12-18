@@ -1,0 +1,10 @@
+build/
+DerivedData/
+*.xcodeproj
+xcuserdata/
+.DS_Store
+Payload/
+*.ipa
+dist/
+out/
+.vs/

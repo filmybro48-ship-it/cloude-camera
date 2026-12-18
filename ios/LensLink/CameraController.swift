@@ -1,0 +1,310 @@
+import AVFoundation
+import UIKit
+
+enum Lens: String, CaseIterable, Identifiable {
+    case backWide = "Main"
+    case backUltraWide = "Ultra Wide"
+    case backTele = "Telephoto"
+    case front = "Front"
+
+    var id: String { rawValue }
+
+    var deviceType: AVCaptureDevice.DeviceType {
+        switch self {
+        case .backWide, .front: return .builtInWideAngleCamera
+        case .backUltraWide: return .builtInUltraWideCamera
+        case .backTele: return .builtInTelephotoCamera
+        }
+    }
+    var position: AVCaptureDevice.Position { self == .front ? .front : .back }
+
+    /// Cinematic Video capture (iOS 26) is only offered on the back Dual Wide and the front TrueDepth camera.
+    func device(cinematic: Bool) -> AVCaptureDevice? {
+        if cinematic {
+            switch self {
+            case .front: return AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .front)
+            case .backWide: return AVCaptureDevice.default(.builtInDualWideCamera, for: .video, position: .back)
+            default: return nil
+            }
+        }
+        return AVCaptureDevice.default(deviceType, for: .video, position: position)
+    }
+    var device: AVCaptureDevice? { device(cinematic: false) }
+}
+
+struct VideoMode: Hashable, Identifiable {
+    let width: Int
+    let height: Int
+    var id: String { "\(width)x\(height)" }
+    var label: String { height >= 2160 ? "4K" : "\(height)p" }
+}
+
+struct ModeOption: Hashable {
+    let mode: VideoMode
+    let fps: [Int]
+}
+
+/// Owns the AVCaptureSession. Frames are NV12 (video range) and delivered on `frameQueue`.
+final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
+                              AVCaptureSessionControlsDelegate {
+    let session = AVCaptureSession()
+    var onFrame: ((CVPixelBuffer, CMTime) -> Void)?
+    /// Called on main when hardware Camera Control (iPhone 16/17) changes a value.
+    var onHardwareZoom: ((Double) -> Void)?
+    var onHardwareAperture: ((Double) -> Void)?
+
+    private let sessionQueue = DispatchQueue(label: "lenslink.session")
+    private let frameQueue = DispatchQueue(label: "lenslink.frames", qos: .userInteractive)
+    private let output = AVCaptureVideoDataOutput()
+    private let metadataOutput = AVCaptureMetadataOutput()
+    private var input: AVCaptureDeviceInput?
+    private(set) var device: AVCaptureDevice?
+    private var controlsInstalled = false
+
+    func requestAccess(_ done: @escaping (Bool) -> Void) {
+        AVCaptureDevice.requestAccess(for: .video) { ok in DispatchQueue.main.async { done(ok) } }
+    }
+
+    struct Result {
+        var ok: Bool
+        var cinematicActive: Bool
+        var apertureRange: ClosedRange<Float>?
+        var apertureDefault: Float?
+    }
+
+    func configure(lens: Lens, cinematic: Bool, mode: VideoMode, fps: Int,
+                   rotate180: Bool, mirrored: Bool, completion: @escaping (Result) -> Void) {
+        sessionQueue.async {
+            func finish(_ r: Result) { DispatchQueue.main.async { completion(r) } }
+            guard let dev = lens.device(cinematic: cinematic),
+                  let newInput = try? AVCaptureDeviceInput(device: dev) else {
+                finish(Result(ok: false, cinematicActive: false)); return
+            }
+            self.session.beginConfiguration()
+            self.session.sessionPreset = .inputPriority
+            if let old = self.input { self.session.removeInput(old) }
+            guard self.session.canAddInput(newInput) else {
+                self.session.commitConfiguration()
+                finish(Result(ok: false, cinematicActive: false)); return
+            }
+            self.session.addInput(newInput)
+            self.input = newInput
+            self.device = dev
+
+            if !self.session.outputs.contains(self.output) {
+                self.output.videoSettings = [
+                    kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+                ]
+                self.output.alwaysDiscardsLateVideoFrames = true
+                self.output.setSampleBufferDelegate(self, queue: self.frameQueue)
+                if self.session.canAddOutput(self.output) { self.session.addOutput(self.output) }
+            }
+
+            var ok = false
+            if let fmt = Self.bestFormat(dev, mode: mode, fps: fps, cinematic: cinematic) {
+                do {
+                    try dev.lockForConfiguration()
+                    dev.activeFormat = fmt
+                    let d = CMTime(value: 1, timescale: CMTimeScale(fps))
+                    dev.activeVideoMinFrameDuration = d
+                    dev.activeVideoMaxFrameDuration = d
+                    dev.unlockForConfiguration()
+                    ok = true
+                } catch {}
+            }
+
+            // Cinematic Video: enabled on the input, and the metadata output must carry the required types.
+            var cinematicActive = false
+            if cinematic, ok, newInput.isCinematicVideoCaptureSupported {
+                newInput.isCinematicVideoCaptureEnabled = true
+                if !self.session.outputs.contains(self.metadataOutput), self.session.canAddOutput(self.metadataOutput) {
+                    self.session.addOutput(self.metadataOutput)
+                }
+                self.metadataOutput.metadataObjectTypes = self.metadataOutput.requiredMetadataObjectTypesForCinematicVideoCapture
+                cinematicActive = newInput.isCinematicVideoCaptureEnabled
+            } else if self.session.outputs.contains(self.metadataOutput) {
+                self.session.removeOutput(self.metadataOutput)
+            }
+
+            if let conn = self.output.connection(with: .video) {
+                let angle: CGFloat = rotate180 ? 180 : 0
+                if conn.isVideoRotationAngleSupported(angle) { conn.videoRotationAngle = angle }
+                if conn.isVideoMirroringSupported {
+                    conn.automaticallyAdjustsVideoMirroring = false
+                    conn.isVideoMirrored = mirrored
+                }
+                if cinematicActive, conn.isVideoStabilizationSupported {
+                    conn.preferredVideoStabilizationMode = .cinematicExtendedEnhanced
+                }
+            }
+            self.session.commitConfiguration()
+            if !self.session.isRunning { self.session.startRunning() }
+            self.installHardwareControlsIfNeeded()
+
+            var range: ClosedRange<Float>?
+            var def: Float?
+            if cinematicActive {
+                let f = dev.activeFormat
+                if f.minSimulatedAperture > 0, f.maxSimulatedAperture >= f.minSimulatedAperture {
+                    range = f.minSimulatedAperture...f.maxSimulatedAperture
+                    def = f.defaultSimulatedAperture
+                    newInput.simulatedAperture = f.defaultSimulatedAperture
+                }
+            }
+            finish(Result(ok: ok, cinematicActive: cinematicActive, apertureRange: range, apertureDefault: def))
+        }
+    }
+
+    func stop() { sessionQueue.async { self.session.stopRunning() } }
+
+    // MARK: formats
+
+    private static func is420(_ f: AVCaptureDevice.Format) -> Bool {
+        CMFormatDescriptionGetMediaSubType(f.formatDescription) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+    }
+
+    static func bestFormat(_ dev: AVCaptureDevice, mode: VideoMode, fps: Int, cinematic: Bool) -> AVCaptureDevice.Format? {
+        let candidates = dev.formats.filter { f in
+            let d = CMVideoFormatDescriptionGetDimensions(f.formatDescription)
+            return Int(d.width) == mode.width && Int(d.height) == mode.height && is420(f)
+                && f.videoSupportedFrameRateRanges.contains { $0.maxFrameRate >= Double(fps) }
+                && (!cinematic || f.isCinematicVideoCaptureSupported)
+        }
+        // Widest field of view first (avoids cropped/binned variants).
+        return candidates.max { $0.videoFieldOfView < $1.videoFieldOfView }
+    }
+
+    /// Everything this device actually reports, so the UI never offers a mode the sensor can't do.
+    static func availableModes(lens: Lens, cinematic: Bool) -> [ModeOption] {
+        guard let dev = lens.device(cinematic: cinematic) else { return [] }
+        var best: [VideoMode: Double] = [:]
+        for f in dev.formats where is420(f) {
+            if cinematic && !f.isCinematicVideoCaptureSupported { continue }
+            let d = CMVideoFormatDescriptionGetDimensions(f.formatDescription)
+            guard d.height >= 720, abs(Double(d.width) / Double(d.height) - 16.0 / 9.0) < 0.02 else { continue }
+            let m = VideoMode(width: Int(d.width), height: Int(d.height))
+            let maxFps = f.videoSupportedFrameRateRanges.map(\.maxFrameRate).max() ?? 0
+            best[m] = max(best[m] ?? 0, maxFps)
+        }
+        return best.keys.sorted { $0.height < $1.height }.map { m in
+            let maxFps = best[m] ?? 30
+            let opts = [24, 30, 60, 120].filter { Double($0) <= maxFps + 0.5 }
+            return ModeOption(mode: m, fps: opts.isEmpty ? [30] : opts)
+        }
+    }
+
+    // MARK: manual controls
+
+    private func withDevice(_ body: @escaping (AVCaptureDevice) -> Void) {
+        sessionQueue.async {
+            guard let d = self.device else { return }
+            do { try d.lockForConfiguration(); body(d); d.unlockForConfiguration() } catch {}
+        }
+    }
+
+    func setZoom(_ factor: CGFloat) {
+        withDevice { d in d.videoZoomFactor = max(d.minAvailableVideoZoomFactor, min(factor, min(d.maxAvailableVideoZoomFactor, 10))) }
+    }
+
+    func setTorch(_ on: Bool) {
+        withDevice { d in if d.hasTorch { d.torchMode = on ? .on : .off } }
+    }
+
+    /// Cinematic "f-number" (simulated aperture): smaller = stronger bokeh.
+    func setSimulatedAperture(_ f: Float) {
+        sessionQueue.async {
+            guard let i = self.input, i.isCinematicVideoCaptureEnabled else { return }
+            let fmt = i.device.activeFormat
+            i.simulatedAperture = max(fmt.minSimulatedAperture, min(f, fmt.maxSimulatedAperture))
+        }
+    }
+
+    /// Tap-to-focus. In Cinematic mode this drives the rack-focus tracker; otherwise normal focus/exposure point.
+    func focus(at point: CGPoint, cinematic: Bool) {
+        withDevice { d in
+            if cinematic {
+                d.setCinematicVideoTrackingFocus(at: point, focusMode: .strong)
+            } else {
+                if d.isFocusPointOfInterestSupported { d.focusPointOfInterest = point }
+                if d.isFocusModeSupported(.continuousAutoFocus) { d.focusMode = .continuousAutoFocus }
+            }
+        }
+    }
+
+    func setAutoExposure() {
+        withDevice { d in if d.isExposureModeSupported(.continuousAutoExposure) { d.exposureMode = .continuousAutoExposure } }
+    }
+
+    func setManualExposure(iso: Float, shutterDenominator: Double) {
+        withDevice { d in
+            let f = d.activeFormat
+            let clampedISO = max(f.minISO, min(iso, f.maxISO))
+            var dur = CMTime(value: 1, timescale: CMTimeScale(max(1, shutterDenominator)))
+            if dur < f.minExposureDuration { dur = f.minExposureDuration }
+            if dur > f.maxExposureDuration { dur = f.maxExposureDuration }
+            d.setExposureModeCustom(duration: dur, iso: clampedISO, completionHandler: nil)
+        }
+    }
+
+    func setExposureBias(_ ev: Float) {
+        withDevice { d in d.setExposureTargetBias(max(d.minExposureTargetBias, min(ev, d.maxExposureTargetBias)), completionHandler: nil) }
+    }
+
+    func setAutoFocus() {
+        withDevice { d in if d.isFocusModeSupported(.continuousAutoFocus) { d.focusMode = .continuousAutoFocus } }
+    }
+
+    func setManualFocus(_ position: Float) {
+        withDevice { d in
+            if d.isLockingFocusWithCustomLensPositionSupported {
+                d.setFocusModeLocked(lensPosition: max(0, min(1, position)), completionHandler: nil)
+            }
+        }
+    }
+
+    func setAutoWhiteBalance() {
+        withDevice { d in if d.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) { d.whiteBalanceMode = .continuousAutoWhiteBalance } }
+    }
+
+    func setManualWhiteBalance(kelvin: Float) {
+        withDevice { d in
+            guard d.isLockingWhiteBalanceWithCustomDeviceGainsSupported else { return }
+            let tt = AVCaptureDevice.WhiteBalanceTemperatureAndTintValues(temperature: kelvin, tint: 0)
+            var g = d.deviceWhiteBalanceGains(for: tt)
+            let m = d.maxWhiteBalanceGain
+            g.redGain = max(1, min(g.redGain, m))
+            g.greenGain = max(1, min(g.greenGain, m))
+            g.blueGain = max(1, min(g.blueGain, m))
+            d.setWhiteBalanceModeLocked(with: g, completionHandler: nil)
+        }
+    }
+
+    // MARK: Camera Control (iPhone 16/17 hardware button)
+
+    private func installHardwareControlsIfNeeded() {
+        guard !controlsInstalled else { return }
+        controlsInstalled = true
+        session.setControlsDelegate(self, queue: DispatchQueue.main)
+        let zoom = AVCaptureSlider("Zoom", symbolName: "plus.magnifyingglass", in: 1...10, step: 0.1)
+        zoom.value = 1
+        zoom.setActionQueue(DispatchQueue.main) { [weak self] v in self?.onHardwareZoom?(Double(v)) }
+        let aperture = AVCaptureSlider("Aperture", symbolName: "camera.aperture", in: 1.4...16, step: 0.1)
+        aperture.value = 2.8
+        aperture.setActionQueue(DispatchQueue.main) { [weak self] v in self?.onHardwareAperture?(Double(v)) }
+        session.beginConfiguration()
+        for c in [zoom, aperture] where session.canAddControl(c) { session.addControl(c) }
+        session.commitConfiguration()
+    }
+
+    func sessionControlsDidBecomeActive(_ session: AVCaptureSession) {}
+    func sessionControlsWillEnterFullscreenAppearance(_ session: AVCaptureSession) {}
+    func sessionControlsWillExitFullscreenAppearance(_ session: AVCaptureSession) {}
+    func sessionControlsDidBecomeInactive(_ session: AVCaptureSession) {}
+
+    // MARK: delegate
+
+    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        guard let pb = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        onFrame?(pb, CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
+    }
+}

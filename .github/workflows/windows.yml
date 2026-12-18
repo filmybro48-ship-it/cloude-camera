@@ -1,0 +1,34 @@
+name: Windows build
+
+on:
+  push:
+    paths: ['windows/**', '.github/workflows/windows.yml']
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        run: cmake -S windows -B build -A x64
+
+      - name: Build
+        run: cmake --build build --config Release --parallel
+
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item build/Release/LensLink.exe dist/
+          Copy-Item build/Release/lenslink_vcam.dll dist/
+          Compress-Archive -Path dist/* -DestinationPath LensLink-windows.zip -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LensLink-windows
+          path: |
+            LensLink-windows.zip
+            dist/LensLink.exe
+            dist/lenslink_vcam.dll

@@ -1,0 +1,38 @@
+name: macOS build
+
+on:
+  push:
+    paths: ['macos/**', '.github/workflows/macos.yml']
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate project
+        working-directory: macos
+        run: xcodegen generate
+
+      - name: Build
+        working-directory: macos
+        run: |
+          xcodebuild -project LensLinkMac.xcodeproj -scheme LensLinkMac -configuration Release \
+            -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build | tee build.log | tail -n 60
+
+      - name: Ad-hoc sign and zip
+        working-directory: macos
+        run: |
+          APP=build/Build/Products/Release/LensLinkMac.app
+          codesign --force --deep -s - "$APP"
+          ditto -c -k --keepParent "$APP" LensLink-macOS.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LensLink-macOS
+          path: macos/LensLink-macOS.zip

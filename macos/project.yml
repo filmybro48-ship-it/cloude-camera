@@ -1,0 +1,29 @@
+name: LensLinkMac
+options:
+  bundleIdPrefix: app.lenslink
+  deploymentTarget:
+    macOS: "13.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+targets:
+  LensLinkMac:
+    type: application
+    platform: macOS
+    sources:
+      - LensLinkMac
+    info:
+      path: LensLinkMac/Info.plist
+      properties:
+        CFBundleDisplayName: LensLink
+        LSMinimumSystemVersion: "13.0"
+        NSLocalNetworkUsageDescription: LensLink receives video from your iPhone over your local network.
+        NSHighResolutionCapable: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.lenslink.mac
+        GENERATE_INFOPLIST_FILE: NO
+        ENABLE_APP_SANDBOX: NO
