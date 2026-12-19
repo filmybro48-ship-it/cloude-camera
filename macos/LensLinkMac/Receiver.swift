@@ -112,7 +112,7 @@ final class Receiver: ObservableObject {
         defer { freeaddrinfo(res) }
         let fd = socket(AF_INET, SOCK_STREAM, 0)
         if fd < 0 { return -1 }
-        if connect(fd, ai.pointee.ai_addr, ai.pointee.ai_addrlen) != 0 { close(fd); return -1 }
+        if Darwin.connect(fd, ai.pointee.ai_addr, ai.pointee.ai_addrlen) != 0 { close(fd); return -1 }
         var one: Int32 = 1
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size))
         return fd
@@ -132,7 +132,7 @@ enum Usbmux {
         }
         let len = socklen_t(MemoryLayout<sockaddr_un>.size)
         let rc = withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, len) }
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(fd, $0, len) }
         }
         if rc != 0 { close(fd); return -1 }
         return fd
