@@ -24,11 +24,12 @@ jobs:
       - name: Build (unsigned)
         working-directory: ios
         run: |
+          set -o pipefail
           xcodebuild -project LensLink.xcodeproj -scheme LensLink \
             -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
             -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
-            build | tee build.log | tail -n 60
+            build | tee build.log | tail -n 80
 
       - name: Package ipa
         working-directory: ios

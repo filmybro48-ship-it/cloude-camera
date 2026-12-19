@@ -24,9 +24,10 @@ jobs:
       - name: Build
         working-directory: macos
         run: |
+          set -o pipefail
           xcodebuild -project LensLinkMac.xcodeproj -scheme LensLinkMac -configuration Release \
             -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
-            build | tee build.log | tail -n 60
+            build | tee build.log | tail -n 80
 
       - name: Ad-hoc sign and zip
         working-directory: macos
