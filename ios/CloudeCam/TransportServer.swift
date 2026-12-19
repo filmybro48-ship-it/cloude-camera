@@ -13,9 +13,12 @@ final class TransportServer {
     private let queue = DispatchQueue(label: "cloudecam.net")
     private var listener: NWListener?
     private var connection: NWConnection?
+    // Guarded by stateLock (NOT queue.sync: the NWConnection state handler runs on `queue`,
+    // and the engine calls send() from inside onConnect -> queue.sync there is a deadlock/crash).
+    private let stateLock = NSLock()
     private var pendingBytes = 0
 
-    var isConnected: Bool { queue.sync { connection != nil } }
+    var isConnected: Bool { stateLock.lock(); defer { stateLock.unlock() }; return connection != nil }
 
     func start() {
         let tcp = NWProtocolTCP.Options()
@@ -34,18 +37,19 @@ final class TransportServer {
     }
 
     func stop() {
-        queue.async {
-            self.connection?.cancel()
-            self.connection = nil
-            self.listener?.cancel()
-            self.listener = nil
-        }
+        stateLock.lock(); let c = connection; connection = nil; stateLock.unlock()
+        c?.cancel()
+        listener?.cancel()
+        listener = nil
     }
 
     private func accept(_ c: NWConnection) {
-        connection?.cancel()
+        stateLock.lock()
+        let old = connection
         connection = c
         pendingBytes = 0
+        stateLock.unlock()
+        old?.cancel()
         c.stateUpdateHandler = { [weak self, weak c] state in
             guard let self, let c else { return }
             switch state {
@@ -61,8 +65,11 @@ final class TransportServer {
     }
 
     private func drop(_ c: NWConnection) {
-        guard connection === c else { return }
-        connection = nil
+        stateLock.lock()
+        let isCurrent = connection === c
+        if isCurrent { connection = nil }
+        stateLock.unlock()
+        guard isCurrent else { return }
         c.cancel()
         onDisconnect?()
     }
@@ -96,15 +103,17 @@ final class TransportServer {
     /// Returns false if the packet was dropped (no connection or send queue too deep).
     @discardableResult
     func send(_ packet: Data, droppable: Bool) -> Bool {
-        queue.sync {
-            guard let c = connection else { return false }
-            if droppable && pendingBytes > 2_000_000 { return false }
-            pendingBytes += packet.count
-            c.send(content: packet, completion: .contentProcessed { [weak self] _ in
-                self?.queue.async { self?.pendingBytes -= packet.count }
-            })
-            return true
-        }
+        stateLock.lock()
+        guard let c = connection else { stateLock.unlock(); return false }
+        if droppable && pendingBytes > 2_000_000 { stateLock.unlock(); return false }
+        pendingBytes += packet.count
+        stateLock.unlock()
+        let n = packet.count
+        c.send(content: packet, completion: .contentProcessed { [weak self] _ in
+            guard let self else { return }
+            self.stateLock.lock(); self.pendingBytes -= n; self.stateLock.unlock()
+        })
+        return true
     }
 
     static func localIPv4Addresses() -> [String] {

@@ -14,6 +14,9 @@
 #include <vector>
 #include <mutex>
 #include <algorithm>
+#include <deque>
+#include <fstream>
+#include <ctime>
 #include "common.h"
 #include "usbmux.h"
 #include "decoder.h"
@@ -21,7 +24,8 @@
 
 namespace {
 
-HWND g_hwnd, g_ipEdit, g_status;
+HWND g_hwnd, g_ipEdit, g_status, g_logEdit;
+std::deque<std::wstring> g_log;
 std::atomic<bool> g_run{true};
 std::atomic<bool> g_wifiRequested{false};
 std::mutex g_mutex;
@@ -34,10 +38,21 @@ constexpr int ID_CONNECT = 101;
 constexpr UINT WM_STATUS = WM_APP + 1;
 
 void SetStatus(const std::wstring& s) {
-    { std::lock_guard<std::mutex> lk(g_mutex); g_statusText = s; }
+    {
+        std::lock_guard<std::mutex> lk(g_mutex);
+        if (s != g_statusText) {
+            g_statusText = s;
+            time_t t = time(nullptr); tm lt{}; localtime_s(&lt, &t);
+            wchar_t ts[16]; wcsftime(ts, 16, L"%H:%M:%S ", &lt);
+            g_log.push_back(std::wstring(ts) + s);
+            if (g_log.size() > 300) g_log.pop_front();
+            wchar_t tmp[MAX_PATH]; GetTempPathW(MAX_PATH, tmp);
+            std::wofstream f(std::wstring(tmp) + L"CloudeCam.log", std::ios::app);
+            f << g_log.back() << L"\n";
+        }
+    }
     if (g_hwnd) PostMessage(g_hwnd, WM_STATUS, 0, 0);
 }
-
 
 // ---- Wi-Fi auto-discovery (Bonjour / DNS-SD: _cloudecam._tcp) ----
 std::string g_foundHost;
@@ -195,9 +210,10 @@ void NetworkThread() {
             continue;
         }
         int nd = 1; setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (char*)&nd, sizeof(nd));
+        DWORD to = 8000; setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (char*)&to, sizeof(to));
         RunSession(s, via);
         closesocket(s);
-        SetStatus(L"Disconnected");
+        SetStatus(L"Disconnected (no data from phone for 8s, or phone app closed) - reconnecting");
         Sleep(500);
     }
     MFShutdown();
@@ -250,10 +266,12 @@ bool StartVirtualCamera() {
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CREATE:
-        g_status = CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE, 10, 8, 640, 22, hwnd, nullptr, nullptr, nullptr);
+        g_status = CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE, 10, 8, 890, 22, hwnd, nullptr, nullptr, nullptr);
         CreateWindowW(L"STATIC", L"Manual IP (only if auto fails)", WS_CHILD | WS_VISIBLE, 10, 38, 200, 22, hwnd, nullptr, nullptr, nullptr);
         g_ipEdit = CreateWindowW(L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER, 215, 36, 140, 24, hwnd, nullptr, nullptr, nullptr);
         CreateWindowW(L"BUTTON", L"Connect Wi-Fi", WS_CHILD | WS_VISIBLE, 365, 36, 110, 24, hwnd, (HMENU)ID_CONNECT, nullptr, nullptr);
+        g_logEdit = CreateWindowW(L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
+                                  500, 72, 400, 270, hwnd, nullptr, nullptr, nullptr);
         SetTimer(hwnd, 1, 66, nullptr);
         return 0;
     case WM_COMMAND:
@@ -265,8 +283,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
     case WM_STATUS: {
-        std::wstring t; { std::lock_guard<std::mutex> lk(g_mutex); t = g_statusText; }
+        std::wstring t, all;
+        { std::lock_guard<std::mutex> lk(g_mutex); t = g_statusText; for (auto& l : g_log) all += l + L"\r\n"; }
         SetWindowTextW(g_status, t.c_str());
+        SetWindowTextW(g_logEdit, all.c_str());
+        SendMessage(g_logEdit, EM_LINESCROLL, 0, 100000);
         return 0;
     }
     case WM_TIMER:
@@ -305,7 +326,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     wc.hCursor = LoadCursor(nullptr, IDC_ARROW); wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
     RegisterClassW(&wc);
     g_hwnd = CreateWindowW(L"CloudeCamWnd", L"CloudeCam", WS_OVERLAPPEDWINDOW & ~WS_THICKFRAME & ~WS_MAXIMIZEBOX,
-                           CW_USEDEFAULT, CW_USEDEFAULT, 530, 420, nullptr, nullptr, inst, nullptr);
+                           CW_USEDEFAULT, CW_USEDEFAULT, 930, 420, nullptr, nullptr, inst, nullptr);
     ShowWindow(g_hwnd, show);
 
     g_bridge.Start();
