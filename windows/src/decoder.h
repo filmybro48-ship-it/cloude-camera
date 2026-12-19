@@ -8,6 +8,8 @@
 #include <mftransform.h>
 #include <mferror.h>
 #include <wmcodecdsp.h>
+#include <codecapi.h>
+#include <strmif.h>
 #include <wrl/client.h>
 #include <functional>
 #include <string>
@@ -29,6 +31,15 @@ public:
 
         ComPtr<IMFAttributes> attrs;
         if (SUCCEEDED(mft_->GetAttributes(&attrs))) attrs->SetUINT32(MF_LOW_LATENCY, TRUE);
+
+        {   // minimum decode latency: no reorder / frame-delay buffering
+            ComPtr<ICodecAPI> api;
+            if (SUCCEEDED(mft_.As(&api))) {
+                VARIANT v; VariantInit(&v);
+                v.vt = VT_BOOL; v.boolVal = VARIANT_TRUE;
+                api->SetValue(&CODECAPI_AVLowLatencyMode, &v);
+            }
+        }
 
         SetupD3D();
 

@@ -14,6 +14,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - uses: microsoft/setup-msbuild@v2
+
+      - name: Build Softcam (DirectShow virtual camera so OBS can see the phone)
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          git clone --depth 1 https://github.com/tshino/softcam softcam-src
+          Get-ChildItem softcam-src -Recurse -Include *.cpp,*.h,*.rc,*.def | ForEach-Object {
+            $t = [IO.File]::ReadAllText($_.FullName)
+            if ($t.Contains('DirectShow Softcam')) { [IO.File]::WriteAllText($_.FullName, $t.Replace('DirectShow Softcam','Cloude Camera (OBS)')) }
+          }
+          msbuild softcam-src/softcam.sln /p:Configuration=Release /p:Platform=x64 /m
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item (Get-ChildItem softcam-src -Recurse -Filter softcam.dll | Select-Object -First 1).FullName dist/softcam.dll
+
       - name: Configure
         run: cmake -S windows -B build -A x64
 

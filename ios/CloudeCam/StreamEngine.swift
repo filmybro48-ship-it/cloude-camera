@@ -28,7 +28,7 @@ final class StreamEngine: ObservableObject {
     @Published var apertureRange: ClosedRange<Double> = 1.4...16
 
     // camera controls
-    @Published var stabilization = 0 { didSet { camera.setStabilization([.auto, .standard, .cinematic, .off][stabilization]) } }
+    @Published var stabilization = 1 { didSet { camera.setStabilization([.auto, .standard, .cinematic, .off][stabilization]) } }
     @Published var lowLightBoost = true { didSet { camera.setLowLightBoost(lowLightBoost) } }
     @Published var videoHDR = false { didSet { camera.setVideoHDR(videoHDR) } }
     @Published var centerStage = false { didSet { camera.setCenterStage(centerStage) } }
@@ -145,8 +145,8 @@ final class StreamEngine: ObservableObject {
                 self.aperture = Double(r.apertureDefault ?? range.lowerBound)
             }
             if self.cinematic && !r.cinematicActive && r.ok {
-                self.status = "Cinematic unavailable here (needs iOS 26 + Main/Front lens)"
-            }
+                self.status = "Cinematic OFF: iOS refused it for \(self.lens.rawValue) \(self.mode.label)@\(self.fps) - try 30 fps"
+            } else if r.cinematicActive { self.status = "Cinematic ON" }
             if !r.ok { self.status = "\(self.lens.rawValue) can't do \(self.mode.label)@\(self.fps)"; return }
             self.reconfigureEncoder()
             self.camera.setZoom(CGFloat(self.zoom))

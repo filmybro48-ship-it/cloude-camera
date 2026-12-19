@@ -21,6 +21,8 @@
 #include "usbmux.h"
 #include "decoder.h"
 #include "bridge.h"
+#include "lan_scan.h"
+#include "softcam_out.h"
 
 namespace {
 
@@ -32,6 +34,7 @@ std::mutex g_mutex;
 std::string g_wifiHost;
 std::wstring g_statusText = L"Starting...";
 VcamBridge g_bridge;
+SoftcamOut g_softcam;
 ComPtr<IMFVirtualCamera> g_vcam;
 
 constexpr int ID_CONNECT = 101;
@@ -193,6 +196,14 @@ void NetworkThread() {
             { std::lock_guard<std::mutex> lk(g_mutex);
               host = g_foundHost; if (g_foundPort) port = g_foundPort;
               if (host.empty() && g_wifiRequested) host = g_wifiHost; }
+            if (host.empty()) {   // mDNS found nothing: probe the LAN directly
+                static int tick = 0;
+                if ((tick++ % 3) == 0) {
+                    SetStatus(L"Scanning the Wi-Fi network for the phone app...");
+                    host = ScanLanForPhone(kPhonePort);
+                    if (!host.empty()) SetStatus(L"Found phone on Wi-Fi at " + std::wstring(host.begin(), host.end()));
+                }
+            }
             if (!host.empty()) {
                 addrinfo hints{}, *res = nullptr;
                 hints.ai_family = AF_INET; hints.ai_socktype = SOCK_STREAM;
@@ -242,7 +253,9 @@ bool InstallCameraDriver() {
     std::wstring src = ExeDir() + L"\\cloudecam_vcam.dll";
     std::wstring args = L"/c mkdir \"%ProgramFiles%\\CloudeCam\" 2>nul & copy /y \"" + src +
                         L"\" \"%ProgramFiles%\\CloudeCam\\cloudecam_vcam.dll\" & "
-                        L"regsvr32 /s \"%ProgramFiles%\\CloudeCam\\cloudecam_vcam.dll\"";
+                        L"regsvr32 /s \"%ProgramFiles%\\CloudeCam\\cloudecam_vcam.dll\" & "
+                        L"if exist \"" + ExeDir() + L"\\softcam.dll\" ( copy /y \"" + ExeDir() + L"\\softcam.dll\" \"%ProgramFiles%\\CloudeCam\\softcam.dll\" & "
+                        L"regsvr32 /s \"%ProgramFiles%\\CloudeCam\\softcam.dll\" )";
     SHELLEXECUTEINFOW sei{ sizeof(sei) };
     sei.fMask = SEE_MASK_NOCLOSEPROCESS;
     sei.lpVerb = L"runas";
@@ -318,7 +331,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     WSADATA wsa; WSAStartup(MAKEWORD(2, 2), &wsa);
     MFStartup(MF_VERSION);
 
-    if (!IsRegistered() && !InstallCameraDriver())
+    const bool softcamShipped = GetFileAttributesW((ExeDir() + L"\\softcam.dll").c_str()) != INVALID_FILE_ATTRIBUTES;
+    if ((!IsRegistered() || (softcamShipped && !SoftcamOut::Installed())) && !InstallCameraDriver())
         MessageBoxW(nullptr, L"Could not register the CloudeCam camera (admin approval is required once).", L"CloudeCam", MB_ICONWARNING);
 
     WNDCLASSW wc{};
@@ -330,6 +344,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     ShowWindow(g_hwnd, show);
 
     g_bridge.Start();
+    if (SoftcamOut::Installed()) g_softcam.Start(&g_bridge);
     if (!StartVirtualCamera()) SetStatus(L"Virtual camera failed to start (needs Windows 11 and the registered DLL)");
     std::thread net(NetworkThread);
 
@@ -338,6 +353,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
 
     g_run = false;
     if (g_vcam) { g_vcam->Remove(); g_vcam.Reset(); }
+    g_softcam.Stop();
     g_bridge.Stop();
     if (net.joinable()) net.detach();   // blocked in recv; process exit tears it down
     return 0;

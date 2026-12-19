@@ -83,6 +83,8 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
                   let newInput = try? AVCaptureDeviceInput(device: dev) else {
                 finish(Result(ok: false, cinematicActive: false)); return
             }
+            let wasCinematic = self.input?.isCinematicVideoCaptureEnabled ?? false
+            if self.session.isRunning && (cinematic || wasCinematic) { self.session.stopRunning() }
             self.session.beginConfiguration()
             self.session.sessionPreset = .inputPriority
             if let old = self.input { self.session.removeInput(old) }
@@ -119,7 +121,9 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
 
             // Cinematic Video: enabled on the input, and the metadata output must carry the required types.
             var cinematicActive = false
-            if cinematic, ok, newInput.isCinematicVideoCaptureSupported {
+            if cinematic, ok {
+                // Apple: enabling reconfigures the render pipeline, so do it before the session starts running.
+                // Don't gate on isCinematicVideoCaptureSupported (it can read false mid-configuration); read back after.
                 newInput.isCinematicVideoCaptureEnabled = true
                 if !self.session.outputs.contains(self.metadataOutput), self.session.canAddOutput(self.metadataOutput) {
                     self.session.addOutput(self.metadataOutput)
@@ -138,10 +142,16 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
                     conn.isVideoMirrored = mirrored
                 }
                 if conn.isVideoStabilizationSupported {
-                    conn.preferredVideoStabilizationMode = cinematicActive ? .cinematicExtendedEnhanced : self.stabilization
+                    // cinematicExtended* buffers many frames (big latency) - use the user's choice (default: standard).
+                    conn.preferredVideoStabilizationMode = self.stabilization
                 }
             }
             self.session.commitConfiguration()
+            cinematicActive = cinematicActive && newInput.isCinematicVideoCaptureEnabled
+            if cinematic, lens == .backWide, let main = dev.virtualDeviceSwitchOverVideoZoomFactors.first?.doubleValue {
+                // Dual Wide: 1.0 is the ultra-wide; the 1x "main" camera sits at the first switch-over factor.
+                if (try? dev.lockForConfiguration()) != nil { dev.videoZoomFactor = CGFloat(main); dev.unlockForConfiguration() }
+            }
             if !self.session.isRunning { self.session.startRunning() }
             self.installHardwareControlsIfNeeded()
 

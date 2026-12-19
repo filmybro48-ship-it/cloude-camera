@@ -58,6 +58,13 @@ public:
 
     uint64_t Frames() const { return frames_; }
 
+    bool CopyLatest(std::vector<uint8_t>& out, uint32_t& w, uint32_t& h, uint64_t& seq) {
+        std::lock_guard<std::mutex> lk(m_);
+        if (latest_.empty()) return false;
+        out = latest_; w = w_; h = h_; seq = frames_;
+        return true;
+    }
+
 private:
     void BuildPreview() {   // 480x270 BGRA, nearest sampling (m_ held)
         preview_.resize(480 * 270);

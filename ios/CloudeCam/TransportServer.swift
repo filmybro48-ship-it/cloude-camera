@@ -11,7 +11,6 @@ final class TransportServer {
     var onControl: ((Data) -> Void)?
 
     private let queue = DispatchQueue(label: "cloudecam.net")
-    private var listener: NWListener?
     private var connection: NWConnection?
     // Guarded by stateLock (NOT queue.sync: the NWConnection state handler runs on `queue`,
     // and the engine calls send() from inside onConnect -> queue.sync there is a deadlock/crash).
@@ -20,27 +19,67 @@ final class TransportServer {
 
     var isConnected: Bool { stateLock.lock(); defer { stateLock.unlock() }; return connection != nil }
 
+    private var plainListener: NWListener?
+    private var bonjourListener: NWListener?
+    private var monitor: NWPathMonitor?
+    private var started = false
+
+    /// Two listeners: a plain one on the fixed port (works over the USB tunnel with no network at all, and
+    /// lets the PC find the phone by scanning Wi-Fi), and a Bonjour-advertised one for automatic Wi-Fi discovery.
     func start() {
+        started = true
+        startListeners()
+        let m = NWPathMonitor()
+        m.pathUpdateHandler = { [weak self] _ in self?.queue.asyncAfter(deadline: .now() + 0.5) { self?.ensureListeners() } }
+        m.start(queue: queue)
+        monitor = m
+    }
+
+    private func tcpParams() -> NWParameters {
         let tcp = NWProtocolTCP.Options()
         tcp.noDelay = true
-        let params = NWParameters(tls: nil, tcp: tcp)
-        params.includePeerToPeer = false
-        guard let port = NWEndpoint.Port(rawValue: Self.portNumber),
-              let l = try? NWListener(using: params, on: port) else { return }
-        l.service = NWListener.Service(name: UIDevice.current.name, type: "_cloudecam._tcp")
-        l.newConnectionHandler = { [weak self] c in self?.accept(c) }
-        l.stateUpdateHandler = { state in
-            if case .failed = state { /* will be restarted by engine on foreground */ }
+        return NWParameters(tls: nil, tcp: tcp)
+    }
+
+    private func startListeners() {
+        if plainListener == nil, let port = NWEndpoint.Port(rawValue: Self.portNumber),
+           let l = try? NWListener(using: tcpParams(), on: port) {
+            l.newConnectionHandler = { [weak self] c in self?.accept(c) }
+            l.stateUpdateHandler = { [weak self, weak l] state in
+                if case .failed = state {
+                    l?.cancel()
+                    self?.queue.asyncAfter(deadline: .now() + 1) { self?.plainListener = nil; self?.ensureListeners() }
+                }
+            }
+            l.start(queue: queue)
+            plainListener = l
         }
-        l.start(queue: queue)
-        listener = l
+        if bonjourListener == nil, let l = try? NWListener(using: tcpParams()) {
+            l.service = NWListener.Service(name: UIDevice.current.name, type: "_cloudecam._tcp")
+            l.newConnectionHandler = { [weak self] c in self?.accept(c) }
+            l.stateUpdateHandler = { [weak self, weak l] state in
+                if case .failed = state {
+                    l?.cancel()
+                    self?.queue.asyncAfter(deadline: .now() + 1) { self?.bonjourListener = nil; self?.ensureListeners() }
+                }
+            }
+            l.start(queue: queue)
+            bonjourListener = l
+        }
+    }
+
+    private func ensureListeners() {
+        guard started else { return }
+        startListeners()
     }
 
     func stop() {
         stateLock.lock(); let c = connection; connection = nil; stateLock.unlock()
         c?.cancel()
-        listener?.cancel()
-        listener = nil
+        started = false
+        monitor?.cancel(); monitor = nil
+        plainListener?.cancel(); plainListener = nil
+        bonjourListener?.cancel(); bonjourListener = nil
     }
 
     private func accept(_ c: NWConnection) {
@@ -105,7 +144,7 @@ final class TransportServer {
     func send(_ packet: Data, droppable: Bool) -> Bool {
         stateLock.lock()
         guard let c = connection else { stateLock.unlock(); return false }
-        if droppable && pendingBytes > 2_000_000 { stateLock.unlock(); return false }
+        if droppable && pendingBytes > 400_000 { stateLock.unlock(); return false }
         pendingBytes += packet.count
         stateLock.unlock()
         let n = packet.count
