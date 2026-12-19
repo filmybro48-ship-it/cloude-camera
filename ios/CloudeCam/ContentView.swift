@@ -90,15 +90,16 @@ struct ContentView: View {
                     slider("Aperture f/\(String(format: "%.1f", e.aperture))", $e.aperture, e.apertureRange)
                 }
 
-                Picker("Stabilization", selection: $e.stabilization) {
-                    Text("Auto").tag(0); Text("Std").tag(1); Text("Cinematic").tag(2); Text("Off").tag(3)
-                }.pickerStyle(.segmented)
+                Picker("Stabilization (Off = lowest latency)", selection: $e.stabilization) {
+                    ForEach(0..<StreamEngine.stabModes.count, id: \.self) { Text(StreamEngine.stabModes[$0].0).tag($0) }
+                }.pickerStyle(.menu)
+                Text("Active: \(e.camera.activeStabName)").font(.caption2).foregroundStyle(.secondary)
                 HStack {
                     Toggle("Low light", isOn: $e.lowLightBoost)
                     Toggle("HDR", isOn: $e.videoHDR)
                     if e.lens == .front { Toggle("Center Stage", isOn: $e.centerStage) }
                 }.font(.footnote)
-                slider("Zoom \(String(format: "%.1f", e.zoom))x", $e.zoom, 1...10)
+                slider("Zoom \(String(format: "%.1f", e.zoom))x", $e.zoom, e.zoomRange)
                 slider("Exposure \(String(format: "%+.1f", e.exposureBias)) EV", $e.exposureBias, -3...3)
                 HStack {
                     Toggle("Torch", isOn: $e.torch)

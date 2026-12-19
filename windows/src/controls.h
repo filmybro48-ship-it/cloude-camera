@@ -84,8 +84,8 @@ inline std::vector<Item>& Items() {
         cmb("codec", L"Codec", 0, nullptr, nullptr, {"HEVC", "H.264"}, false);
         chk("autoBitrate", L"Auto bitrate", 0);
         sld("bitrate", L"Bitrate (Mbps)", 6, 120, 0);
-        cmb("stab", L"Stabilization", 0, nullptr, nullptr, {"Auto", "Standard", "Cinematic", "Off"}, true);
-        sld("zoom", L"Zoom", 0.5, 10, 0);
+        cmb("stab", L"Stabilization", 0, nullptr, nullptr, {"Off (lowest latency)", "Standard", "Cinematic", "Cinematic Extended", "Cinematic Ext. Enhanced", "Preview Optimized", "Auto"}, true);
+        sld("zoom", L"Zoom", 0.5, 10, 0, "zMin", "zMax");
         sld("aperture", L"Aperture (f/)", 1.4, 16, 0, "apMin", "apMax");
         chk("torch", L"Torch", 0);
         chk("lowLight", L"Low-light boost", 0);

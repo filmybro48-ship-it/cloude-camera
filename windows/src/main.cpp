@@ -341,6 +341,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_mirror = ctl::Raw(j, "mirror") == "true";
         std::string st = ctl::Raw(j, "status");
         std::wstring w(st.begin(), st.end());
+        std::string sa = ctl::Raw(j, "stabActive");
+        w += L"  |  Stabilization active: " + std::wstring(sa.begin(), sa.end());
         SetWindowTextW(g_phoneStatus, (L"Phone: " + w).c_str());
         return 0;
     }

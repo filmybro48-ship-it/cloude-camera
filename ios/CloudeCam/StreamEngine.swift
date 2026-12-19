@@ -29,7 +29,12 @@ final class StreamEngine: ObservableObject {
     @Published var apertureRange: ClosedRange<Double> = 1.4...16
 
     // camera controls
-    @Published var stabilization = 1 { didSet { camera.setStabilization([.auto, .standard, .cinematic, .off][stabilization]) } }
+    static let stabModes: [(String, AVCaptureVideoStabilizationMode)] = [
+        ("Off", .off), ("Standard", .standard), ("Cinematic", .cinematic), ("Cinematic Extended", .cinematicExtended),
+        ("Cinematic Ext. Enhanced", .cinematicExtendedEnhanced), ("Preview Optimized", .previewOptimized), ("Auto", .auto)]
+    /// Index into stabModes. Off by default: every stabilization mode except Off buffers frames and adds latency.
+    @Published var stabilization = 0 { didSet { camera.setStabilization(Self.stabModes[max(0, min(Self.stabModes.count - 1, stabilization))].1) } }
+    @Published var zoomRange: ClosedRange<Double> = 1...10
     @Published var lowLightBoost = true { didSet { camera.setLowLightBoost(lowLightBoost) } }
     @Published var videoHDR = false { didSet { camera.setVideoHDR(videoHDR) } }
     @Published var centerStage = false { didSet { camera.setCenterStage(centerStage) } }
@@ -158,6 +163,7 @@ final class StreamEngine: ObservableObject {
 
     private func reconfigure() {
         guard started, !suppress else { return }
+        camera.setStabilization(Self.stabModes[stabilization].1)
         camera.configure(lens: lens, cinematic: cinematic, mode: mode, fps: fps,
                          rotate180: rotate180, mirrored: mirrored) { [weak self] r in
             guard let self else { return }
@@ -173,6 +179,7 @@ final class StreamEngine: ObservableObject {
             if !r.ok { self.status = "\(self.lens.rawValue) can't do \(self.mode.label)@\(self.fps)"; return }
             self.reconfigureEncoder()
             self.camera.setZoom(CGFloat(self.zoom))
+            self.zoomRange = self.camera.zoomRange
         }
     }
 
@@ -248,7 +255,7 @@ final class StreamEngine: ObservableObject {
         case "codec": if let s = v as? String { codec = (s == "H.264") ? .h264 : .hevc }
         case "autoBitrate": autoBitrate = b
         case "bitrate": if let n { bitrateMbps = n }
-        case "stab": if let n { stabilization = max(0, min(3, Int(n))) }
+        case "stab": if let n { stabilization = max(0, min(Self.stabModes.count - 1, Int(n))) }
         case "lowLight": lowLightBoost = b
         case "hdr": videoHDR = b
         case "centerStage": centerStage = b
@@ -282,7 +289,7 @@ final class StreamEngine: ObservableObject {
             "mode": mode.id, "modes": options.map { $0.mode.id }, "modeLabels": options.map { $0.mode.label },
             "fps": fps, "fpsOptions": fpsOptions,
             "codec": codec.rawValue, "autoBitrate": autoBitrate, "bitrate": bitrateMbps, "effBitrate": effectiveBitrateMbps,
-            "stab": stabilization, "lowLight": lowLightBoost, "hdr": videoHDR, "centerStage": centerStage,
+            "stab": stabilization, "stabActive": camera.activeStabName, "zMin": zoomRange.lowerBound, "zMax": zoomRange.upperBound, "lowLight": lowLightBoost, "hdr": videoHDR, "centerStage": centerStage,
             "zoom": zoom, "torch": torch, "ev": exposureBias,
             "manualExp": manualExposure, "iso": iso, "shutter": shutterDenominator,
             "manualFocus": manualFocus, "focus": focusPosition, "manualWB": manualWB, "kelvin": kelvin,

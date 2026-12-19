@@ -18,17 +18,16 @@ enum Lens: String, CaseIterable, Identifiable {
     }
     var position: AVCaptureDevice.Position { self == .front ? .front : .back }
 
-    /// Cinematic Video capture (iOS 26): pick whichever candidate camera actually reports Cinematic-capable formats.
+    /// Cinematic Video capture (iOS 26): pick whichever camera at this position actually reports Cinematic-capable formats.
     func device(cinematic: Bool) -> AVCaptureDevice? {
         if cinematic {
-            let types: [AVCaptureDevice.DeviceType]
-            switch self {
-            case .front: types = [.builtInTrueDepthCamera, .builtInWideAngleCamera]
-            case .backWide: types = [.builtInDualWideCamera, .builtInTripleCamera, .builtInWideAngleCamera]
-            default: return nil
-            }
-            let devs = types.compactMap { AVCaptureDevice.default($0, for: .video, position: position) }
-            return devs.first(where: { d in d.formats.contains { $0.isCinematicVideoCaptureSupported } }) ?? devs.first
+            guard self == .front || self == .backWide else { return nil }
+            let types: [AVCaptureDevice.DeviceType] = self == .front
+                ? [.builtInTrueDepthCamera, .builtInWideAngleCamera]
+                : [.builtInDualWideCamera, .builtInTripleCamera, .builtInDualCamera, .builtInWideAngleCamera]
+            let found = AVCaptureDevice.DiscoverySession(deviceTypes: types, mediaType: .video, position: position).devices
+            let ordered = types.compactMap { t in found.first { $0.deviceType == t } }
+            return ordered.first(where: { d in d.formats.contains { $0.isCinematicVideoCaptureSupported } }) ?? ordered.first
         }
         return AVCaptureDevice.default(deviceType, for: .video, position: position)
     }
@@ -63,7 +62,10 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     private var input: AVCaptureDeviceInput?
     private(set) var device: AVCaptureDevice?
     private var controlsInstalled = false
-    private var stabilization: AVCaptureVideoStabilizationMode = .auto
+    private var stabilization: AVCaptureVideoStabilizationMode = .off
+    /// Device zoom factor that corresponds to "1x" in the UI (the main camera sits at the first switch-over on virtual devices).
+    private var baseZoom: CGFloat = 1
+    private(set) var activeStabName = "-"
 
     func requestAccess(_ done: @escaping (Bool) -> Void) {
         AVCaptureDevice.requestAccess(for: .video) { ok in DispatchQueue.main.async { done(ok) } }
@@ -154,10 +156,13 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
             }
             self.session.commitConfiguration()
             cinematicActive = cinematicActive && newInput.isCinematicVideoCaptureEnabled
-            if cinematic, lens == .backWide, let main = dev.virtualDeviceSwitchOverVideoZoomFactors.first?.doubleValue {
-                // Dual Wide: 1.0 is the ultra-wide; the 1x "main" camera sits at the first switch-over factor.
-                if (try? dev.lockForConfiguration()) != nil { dev.videoZoomFactor = CGFloat(main); dev.unlockForConfiguration() }
+            self.baseZoom = 1
+            if lens == .backWide, let main = dev.virtualDeviceSwitchOverVideoZoomFactors.first?.doubleValue, main > 1 {
+                // Dual Wide / Triple: factor 1.0 is the ultra-wide; the 1x "main" camera sits at the first switch-over factor.
+                self.baseZoom = CGFloat(main)
             }
+            if (try? dev.lockForConfiguration()) != nil { dev.videoZoomFactor = self.baseZoom; dev.unlockForConfiguration() }
+            self.refreshStabName()
             if !self.session.isRunning { self.session.startRunning() }
             self.installHardwareControlsIfNeeded()
 
@@ -174,7 +179,10 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
             var diag = ""
             if cinematic && !cinematicActive {
                 let n = dev.formats.filter { $0.isCinematicVideoCaptureSupported }.count
-                diag = "\(dev.localizedName): \(n) Cinematic formats, active format supports=\(dev.activeFormat.isCinematicVideoCaptureSupported) \(CMVideoFormatDescriptionGetDimensions(dev.activeFormat.formatDescription).width)w"
+                let list = dev.formats.filter { $0.isCinematicVideoCaptureSupported }.prefix(5).map { f -> String in
+                    let d = CMVideoFormatDescriptionGetDimensions(f.formatDescription)
+                    return "\(d.width)x\(d.height)" }.joined(separator: ",")
+                diag = "\(dev.localizedName) [\(dev.deviceType.rawValue.replacingOccurrences(of: "AVCaptureDeviceType", with: ""))]: \(n) Cinematic formats (\(list)), active format supports=\(dev.activeFormat.isCinematicVideoCaptureSupported) \(CMVideoFormatDescriptionGetDimensions(dev.activeFormat.formatDescription).width)w"
             }
             finish(Result(ok: ok, cinematicActive: cinematicActive, apertureRange: range, apertureDefault: def, diag: diag))
         }
@@ -186,6 +194,7 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
 
     /// Cinematic formats are often 10-bit HDR (x420); the capture output converts them to 8-bit NV12 for us.
     private static func usable(_ f: AVCaptureDevice.Format, cinematic: Bool) -> Bool {
+        if cinematic { return f.isCinematicVideoCaptureSupported }   // any pixel format; the data output converts to NV12
         let t = CMFormatDescriptionGetMediaSubType(f.formatDescription)
         if t == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange || t == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange { return true }
         return cinematic && (t == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange || t == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange)
@@ -226,10 +235,23 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     func setStabilization(_ mode: AVCaptureVideoStabilizationMode) {
         sessionQueue.async {
             self.stabilization = mode
-            if let conn = self.output.connection(with: .video), conn.isVideoStabilizationSupported,
-               !(self.input?.isCinematicVideoCaptureEnabled ?? false) {
+            if let conn = self.output.connection(with: .video), conn.isVideoStabilizationSupported {
                 conn.preferredVideoStabilizationMode = mode
             }
+            self.refreshStabName()
+        }
+    }
+
+    private func refreshStabName() {
+        guard let conn = output.connection(with: .video) else { return }
+        switch conn.activeVideoStabilizationMode {
+        case .off: activeStabName = "Off"
+        case .standard: activeStabName = "Standard"
+        case .cinematic: activeStabName = "Cinematic"
+        case .cinematicExtended: activeStabName = "Cinematic Extended"
+        case .cinematicExtendedEnhanced: activeStabName = "Cinematic Extended Enhanced"
+        case .previewOptimized: activeStabName = "Preview Optimized"
+        default: activeStabName = "Auto"
         }
     }
 
@@ -260,8 +282,21 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         }
     }
 
+    /// `factor` is in UI terms (1.0 = main camera, 0.5 = ultra-wide on virtual devices). Works in normal and Cinematic modes.
     func setZoom(_ factor: CGFloat) {
-        withDevice { d in d.videoZoomFactor = max(d.minAvailableVideoZoomFactor, min(factor, min(d.maxAvailableVideoZoomFactor, 10))) }
+        withDevice { d in
+            let target = factor * self.baseZoom
+            let maxZ = min(d.maxAvailableVideoZoomFactor, d.activeFormat.videoMaxZoomFactor, 10 * self.baseZoom)
+            d.videoZoomFactor = max(d.minAvailableVideoZoomFactor, min(target, maxZ))
+        }
+    }
+
+    /// Smallest and largest UI zoom this camera/format allows.
+    var zoomRange: ClosedRange<Double> {
+        guard let d = device else { return 1...10 }
+        let lo = Double(d.minAvailableVideoZoomFactor / baseZoom)
+        let hi = Double(min(d.maxAvailableVideoZoomFactor, d.activeFormat.videoMaxZoomFactor, 10 * baseZoom) / baseZoom)
+        return lo...max(lo + 0.1, hi)
     }
 
     func setTorch(_ on: Bool) {
