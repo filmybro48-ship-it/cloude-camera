@@ -2,15 +2,15 @@ import Foundation
 import Network
 import UIKit
 
-/// TCP server on port 5566 + Bonjour advertisement. One PC connection at a time.
+/// TCP server on port 5586 + Bonjour advertisement. One PC connection at a time.
 final class TransportServer {
-    static let portNumber: UInt16 = 5566
+    static let portNumber: UInt16 = 5586
 
     var onConnect: (() -> Void)?
     var onDisconnect: (() -> Void)?
     var onControl: ((Data) -> Void)?
 
-    private let queue = DispatchQueue(label: "lenslink.net")
+    private let queue = DispatchQueue(label: "cloudecam.net")
     private var listener: NWListener?
     private var connection: NWConnection?
     private var pendingBytes = 0
@@ -24,7 +24,7 @@ final class TransportServer {
         params.includePeerToPeer = false
         guard let port = NWEndpoint.Port(rawValue: Self.portNumber),
               let l = try? NWListener(using: params, on: port) else { return }
-        l.service = NWListener.Service(name: UIDevice.current.name, type: "_lenslink._tcp")
+        l.service = NWListener.Service(name: UIDevice.current.name, type: "_cloudecam._tcp")
         l.newConnectionHandler = { [weak self] c in self?.accept(c) }
         l.stateUpdateHandler = { state in
             if case .failed = state { /* will be restarted by engine on foreground */ }

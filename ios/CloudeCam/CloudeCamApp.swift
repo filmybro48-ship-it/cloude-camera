@@ -1,7 +1,7 @@
 import SwiftUI
 
 @main
-struct LensLinkApp: App {
+struct CloudeCamApp: App {
     @StateObject private var engine = StreamEngine()
 
     var body: some Scene {

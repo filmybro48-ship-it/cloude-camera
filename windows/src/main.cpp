@@ -1,9 +1,10 @@
-// LensLink for Windows: receives H.264 from the iPhone (USB via usbmuxd, or Wi-Fi),
-// decodes it and feeds the LensLink Camera (Media Foundation virtual camera, Windows 11).
+// CloudeCam for Windows: receives H.264 from the iPhone (USB via usbmuxd, or Wi-Fi),
+// decodes it and feeds the Cloude Camera (Media Foundation virtual camera, Windows 11).
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <shellapi.h>
+#include <windns.h>
 #include <mfapi.h>
 #include <mfidl.h>
 #include <mfvirtualcamera.h>
@@ -35,6 +36,47 @@ constexpr UINT WM_STATUS = WM_APP + 1;
 void SetStatus(const std::wstring& s) {
     { std::lock_guard<std::mutex> lk(g_mutex); g_statusText = s; }
     if (g_hwnd) PostMessage(g_hwnd, WM_STATUS, 0, 0);
+}
+
+
+// ---- Wi-Fi auto-discovery (Bonjour / DNS-SD: _cloudecam._tcp) ----
+std::string g_foundHost;
+uint16_t g_foundPort = 0;
+
+VOID WINAPI ResolveCb(DWORD status, PVOID, PDNS_SERVICE_INSTANCE inst) {
+    if (status == ERROR_SUCCESS && inst && inst->ip4Address) {
+        IN_ADDR a; a.S_un.S_addr = *inst->ip4Address;
+        char ip[INET_ADDRSTRLEN] = {};
+        inet_ntop(AF_INET, &a, ip, sizeof(ip));
+        std::lock_guard<std::mutex> lk(g_mutex);
+        g_foundHost = ip;
+        g_foundPort = inst->wPort;
+    }
+    if (inst) DnsServiceFreeInstance(inst);
+}
+
+VOID WINAPI BrowseCb(DWORD, PVOID, PDNS_RECORD rec) {
+    for (PDNS_RECORD r = rec; r; r = r->pNext) {
+        if (r->wType != DNS_TYPE_PTR || !r->Data.PTR.pNameHost || r->dwTtl == 0) continue;
+        DNS_SERVICE_RESOLVE_REQUEST rr{};
+        rr.Version = DNS_QUERY_REQUEST_VERSION1;
+        rr.InterfaceIndex = 0;
+        rr.QueryName = r->Data.PTR.pNameHost;
+        rr.pResolveCompletionCallback = ResolveCb;
+        auto* cancel = new DNS_SERVICE_CANCEL{};   // small, lives for the process
+        DnsServiceResolve(&rr, cancel);
+    }
+    if (rec) DnsRecordListFree(rec, DnsFreeRecordList);
+}
+
+void StartDiscovery() {
+    static DNS_SERVICE_CANCEL cancel{};
+    DNS_SERVICE_BROWSE_REQUEST req{};
+    req.Version = DNS_QUERY_REQUEST_VERSION1;
+    req.InterfaceIndex = 0;
+    req.QueryName = L"_cloudecam._tcp.local";
+    req.pBrowseCallback = BrowseCb;
+    DnsServiceBrowse(&req, &cancel);
 }
 
 bool RecvAll(SOCKET s, void* buf, int len) {
@@ -113,28 +155,42 @@ void NetworkThread() {
     WSADATA wsa; WSAStartup(MAKEWORD(2, 2), &wsa);
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     MFStartup(MF_VERSION);
+    StartDiscovery();
     while (g_run) {
         SOCKET s = INVALID_SOCKET;
         std::wstring via;
-        if (g_wifiRequested) {
-            std::string host; { std::lock_guard<std::mutex> lk(g_mutex); host = g_wifiHost; }
-            addrinfo hints{}, *res = nullptr;
-            hints.ai_family = AF_INET; hints.ai_socktype = SOCK_STREAM;
-            if (getaddrinfo(host.c_str(), std::to_string(kPhonePort).c_str(), &hints, &res) == 0 && res) {
-                SOCKET t = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-                if (connect(t, res->ai_addr, (int)res->ai_addrlen) == 0) { s = t; via = L"Wi-Fi"; }
-                else closesocket(t);
-                freeaddrinfo(res);
-            }
-        }
-        if (s == INVALID_SOCKET) {
-            for (int id : usbmux::ListDevices()) {
+        std::wstring diag;
+        // 1) USB through Apple's usbmuxd
+        if (!usbmux::DaemonReachable()) {
+            diag = L"USB: Apple Devices / iTunes service not running (install Apple Devices from the Microsoft Store). ";
+        } else {
+            auto ids = usbmux::ListDevices();
+            if (ids.empty()) diag = L"USB: no iPhone detected (unlock it and tap Trust). ";
+            for (int id : ids) {
                 s = usbmux::Connect(id, kPhonePort);
                 if (s != INVALID_SOCKET) { via = L"USB"; break; }
+                diag = L"USB: iPhone found but the app isn't answering (open CloudeCam on the phone). ";
             }
         }
+        // 2) Wi-Fi: auto-discovered phone, then manual IP
         if (s == INVALID_SOCKET) {
-            SetStatus(L"Searching for iPhone (USB needs Apple Devices; open LensLink on the phone)...");
+            std::string host; uint16_t port = kPhonePort;
+            { std::lock_guard<std::mutex> lk(g_mutex);
+              host = g_foundHost; if (g_foundPort) port = g_foundPort;
+              if (host.empty() && g_wifiRequested) host = g_wifiHost; }
+            if (!host.empty()) {
+                addrinfo hints{}, *res = nullptr;
+                hints.ai_family = AF_INET; hints.ai_socktype = SOCK_STREAM;
+                if (getaddrinfo(host.c_str(), std::to_string(port).c_str(), &hints, &res) == 0 && res) {
+                    SOCKET t = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+                    if (connect(t, res->ai_addr, (int)res->ai_addrlen) == 0) { s = t; via = L"Wi-Fi"; }
+                    else { closesocket(t); diag += L"Wi-Fi: found a phone but couldn't connect. "; }
+                    freeaddrinfo(res);
+                }
+            } else diag += L"Wi-Fi: no phone found yet (same network, app open). ";
+        }
+        if (s == INVALID_SOCKET) {
+            SetStatus(L"Searching... " + diag);
             Sleep(1500);
             continue;
         }
@@ -151,7 +207,7 @@ void NetworkThread() {
 
 bool IsRegistered() {
     HKEY k;
-    std::wstring path = L"Software\\Classes\\CLSID\\" LENSLINK_CLSID_STR L"\\InprocServer32";
+    std::wstring path = L"Software\\Classes\\CLSID\\" CLOUDECAM_CLSID_STR L"\\InprocServer32";
     if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, path.c_str(), 0, KEY_READ | KEY_WOW64_64KEY, &k) != ERROR_SUCCESS) return false;
     RegCloseKey(k);
     return true;
@@ -167,10 +223,10 @@ std::wstring ExeDir() {
 // Copies the DLL to Program Files (the Frame Server runs as LocalService and cannot read user folders)
 // and registers it. Needs one UAC prompt.
 bool InstallCameraDriver() {
-    std::wstring src = ExeDir() + L"\\lenslink_vcam.dll";
-    std::wstring args = L"/c mkdir \"%ProgramFiles%\\LensLink\" 2>nul & copy /y \"" + src +
-                        L"\" \"%ProgramFiles%\\LensLink\\lenslink_vcam.dll\" & "
-                        L"regsvr32 /s \"%ProgramFiles%\\LensLink\\lenslink_vcam.dll\"";
+    std::wstring src = ExeDir() + L"\\cloudecam_vcam.dll";
+    std::wstring args = L"/c mkdir \"%ProgramFiles%\\CloudeCam\" 2>nul & copy /y \"" + src +
+                        L"\" \"%ProgramFiles%\\CloudeCam\\cloudecam_vcam.dll\" & "
+                        L"regsvr32 /s \"%ProgramFiles%\\CloudeCam\\cloudecam_vcam.dll\"";
     SHELLEXECUTEINFOW sei{ sizeof(sei) };
     sei.fMask = SEE_MASK_NOCLOSEPROCESS;
     sei.lpVerb = L"runas";
@@ -186,7 +242,7 @@ bool InstallCameraDriver() {
 bool StartVirtualCamera() {
     HRESULT hr = MFCreateVirtualCamera(MFVirtualCameraType_SoftwareCameraSource,
                                        MFVirtualCameraLifetime_Session, MFVirtualCameraAccess_CurrentUser,
-                                       L"LensLink Camera", LENSLINK_CLSID_STR, nullptr, 0, &g_vcam);
+                                       L"Cloude Camera", CLOUDECAM_CLSID_STR, nullptr, 0, &g_vcam);
     if (FAILED(hr)) return false;
     return SUCCEEDED(g_vcam->Start(nullptr));
 }
@@ -195,9 +251,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CREATE:
         g_status = CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE, 10, 8, 640, 22, hwnd, nullptr, nullptr, nullptr);
-        CreateWindowW(L"STATIC", L"Wi-Fi: iPhone IP", WS_CHILD | WS_VISIBLE, 10, 38, 110, 22, hwnd, nullptr, nullptr, nullptr);
-        g_ipEdit = CreateWindowW(L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER, 125, 36, 160, 24, hwnd, nullptr, nullptr, nullptr);
-        CreateWindowW(L"BUTTON", L"Connect Wi-Fi", WS_CHILD | WS_VISIBLE, 295, 36, 110, 24, hwnd, (HMENU)ID_CONNECT, nullptr, nullptr);
+        CreateWindowW(L"STATIC", L"Manual IP (only if auto fails)", WS_CHILD | WS_VISIBLE, 10, 38, 200, 22, hwnd, nullptr, nullptr, nullptr);
+        g_ipEdit = CreateWindowW(L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER, 215, 36, 140, 24, hwnd, nullptr, nullptr, nullptr);
+        CreateWindowW(L"BUTTON", L"Connect Wi-Fi", WS_CHILD | WS_VISIBLE, 365, 36, 110, 24, hwnd, (HMENU)ID_CONNECT, nullptr, nullptr);
         SetTimer(hwnd, 1, 66, nullptr);
         return 0;
     case WM_COMMAND:
@@ -242,13 +298,13 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     MFStartup(MF_VERSION);
 
     if (!IsRegistered() && !InstallCameraDriver())
-        MessageBoxW(nullptr, L"Could not register the LensLink camera (admin approval is required once).", L"LensLink", MB_ICONWARNING);
+        MessageBoxW(nullptr, L"Could not register the CloudeCam camera (admin approval is required once).", L"CloudeCam", MB_ICONWARNING);
 
     WNDCLASSW wc{};
-    wc.lpfnWndProc = WndProc; wc.hInstance = inst; wc.lpszClassName = L"LensLinkWnd";
+    wc.lpfnWndProc = WndProc; wc.hInstance = inst; wc.lpszClassName = L"CloudeCamWnd";
     wc.hCursor = LoadCursor(nullptr, IDC_ARROW); wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
     RegisterClassW(&wc);
-    g_hwnd = CreateWindowW(L"LensLinkWnd", L"LensLink", WS_OVERLAPPEDWINDOW & ~WS_THICKFRAME & ~WS_MAXIMIZEBOX,
+    g_hwnd = CreateWindowW(L"CloudeCamWnd", L"CloudeCam", WS_OVERLAPPEDWINDOW & ~WS_THICKFRAME & ~WS_MAXIMIZEBOX,
                            CW_USEDEFAULT, CW_USEDEFAULT, 530, 420, nullptr, nullptr, inst, nullptr);
     ShowWindow(g_hwnd, show);
 

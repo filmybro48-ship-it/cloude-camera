@@ -1,6 +1,6 @@
-# LensLink wire protocol (v1)
+# CloudeCam wire protocol (v1)
 
-All integers are little-endian. One TCP stream, phone = server (port 5566), PC = client.
+All integers are little-endian. One TCP stream, phone = server (port 5586), PC = client.
 
 ```
 +------+-------+----------+-----------+------------------+
@@ -23,14 +23,14 @@ The decoder on the PC must be re-initialised on every HELLO.
 ## Transports
 
 * **USB**: the PC talks to Apple's usbmuxd (`127.0.0.1:27015`, installed with Apple Devices / iTunes),
-  sends `Connect` for the device ID and port 5566, then the socket becomes a raw tunnel to the phone's server.
-* **Wi-Fi**: the phone advertises Bonjour `_lenslink._tcp`; the PC connects to `<phone-ip>:5566`.
+  sends `Connect` for the device ID and port 5586, then the socket becomes a raw tunnel to the phone's server.
+* **Wi-Fi**: the phone advertises Bonjour `_cloudecam._tcp`; the PC connects to `<phone-ip>:5586`.
 
 ## PC internal: decoder -> virtual camera
 
 The Windows app decodes to NV12, letterboxes to 1920x1080 and pushes frames to the virtual
 camera media source (which runs inside the Windows Frame Server, a different process/session) over
-loopback TCP `127.0.0.1:5577`:
+loopback TCP `127.0.0.1:5587`:
 
 ```
 u32 magic 'LLK1' | u32 width | u32 height | u32 reserved | u64 pts | NV12 (width*height*3/2)

@@ -31,7 +31,7 @@ jobs:
         working-directory: ios
         run: |
           set -o pipefail
-          xcodebuild -project LensLink.xcodeproj -scheme LensLink \
+          xcodebuild -project CloudeCam.xcodeproj -scheme CloudeCam \
             -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
             -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
@@ -41,13 +41,13 @@ jobs:
         working-directory: ios
         run: |
           rm -rf Payload && mkdir Payload
-          cp -R build/Build/Products/Release-iphoneos/LensLink.app Payload/
-          zip -qr LensLink-unsigned.ipa Payload
+          cp -R build/Build/Products/Release-iphoneos/CloudeCam.app Payload/
+          zip -qr CloudeCam-unsigned.ipa Payload
 
       - uses: actions/upload-artifact@v4
         with:
-          name: LensLink-unsigned-ipa
-          path: ios/LensLink-unsigned.ipa
+          name: CloudeCam-unsigned-ipa
+          path: ios/CloudeCam-unsigned.ipa
 
       - name: Publish to the 'latest' release
         if: github.ref == 'refs/heads/main'
@@ -55,4 +55,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create latest --title "Latest build" --notes "Newest builds of every app. Download the file for your device below." --target main || true
-          gh release upload latest ios/LensLink-unsigned.ipa --clobber
+          gh release upload latest ios/CloudeCam-unsigned.ipa --clobber

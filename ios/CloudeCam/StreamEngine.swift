@@ -28,6 +28,10 @@ final class StreamEngine: ObservableObject {
     @Published var apertureRange: ClosedRange<Double> = 1.4...16
 
     // camera controls
+    @Published var stabilization = 0 { didSet { camera.setStabilization([.auto, .standard, .cinematic, .off][stabilization]) } }
+    @Published var lowLightBoost = true { didSet { camera.setLowLightBoost(lowLightBoost) } }
+    @Published var videoHDR = false { didSet { camera.setVideoHDR(videoHDR) } }
+    @Published var centerStage = false { didSet { camera.setCenterStage(centerStage) } }
     @Published var zoom = 1.0 { didSet { camera.setZoom(CGFloat(zoom)) } }
     @Published var torch = false { didSet { camera.setTorch(torch) } }
     @Published var exposureBias = 0.0 { didSet { camera.setExposureBias(Float(exposureBias)) } }
@@ -104,6 +108,7 @@ final class StreamEngine: ObservableObject {
 
     private func refreshOptions() {
         options = CameraController.availableModes(lens: lens, cinematic: cinematic)
+        if options.isEmpty { status = cinematic ? "No Cinematic formats on \(lens.rawValue) (iOS 26 needed)" : "No video formats found" }
         suppress = true
         if !options.contains(where: { $0.mode == mode }) {
             // prefer 1080p, else the largest

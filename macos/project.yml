@@ -1,6 +1,6 @@
-name: LensLinkMac
+name: CloudeCamMac
 options:
-  bundleIdPrefix: app.lenslink
+  bundleIdPrefix: com.filmybro48
   deploymentTarget:
     macOS: "13.0"
   createIntermediateGroups: true
@@ -10,20 +10,20 @@ settings:
     MARKETING_VERSION: "0.1.0"
     CURRENT_PROJECT_VERSION: "1"
 targets:
-  LensLinkMac:
+  CloudeCamMac:
     type: application
     platform: macOS
     sources:
-      - LensLinkMac
+      - CloudeCamMac
     info:
-      path: LensLinkMac/Info.plist
+      path: CloudeCamMac/Info.plist
       properties:
-        CFBundleDisplayName: LensLink
+        CFBundleDisplayName: CloudeCam
         LSMinimumSystemVersion: "13.0"
-        NSLocalNetworkUsageDescription: LensLink receives video from your iPhone over your local network.
+        NSLocalNetworkUsageDescription: CloudeCam receives video from your iPhone over your local network.
         NSHighResolutionCapable: true
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: app.lenslink.mac
+        PRODUCT_BUNDLE_IDENTIFIER: com.filmybro48.cloudecam.mac
         GENERATE_INFOPLIST_FILE: NO
         ENABLE_APP_SANDBOX: NO

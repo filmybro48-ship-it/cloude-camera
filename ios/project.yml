@@ -1,6 +1,6 @@
-name: LensLink
+name: CloudeCam
 options:
-  bundleIdPrefix: app.lenslink
+  bundleIdPrefix: com.filmybro48
   deploymentTarget:
     iOS: "26.0"
   createIntermediateGroups: true
@@ -10,29 +10,29 @@ settings:
     MARKETING_VERSION: "0.1.0"
     CURRENT_PROJECT_VERSION: "1"
 targets:
-  LensLink:
+  CloudeCam:
     type: application
     platform: iOS
     sources:
-      - LensLink
+      - CloudeCam
     info:
-      path: LensLink/Info.plist
+      path: CloudeCam/Info.plist
       properties:
-        CFBundleDisplayName: LensLink
+        CFBundleDisplayName: CloudeCam
         UILaunchScreen: {}
         UIRequiresFullScreen: true
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
           - UIInterfaceOrientationPortrait
-        NSCameraUsageDescription: LensLink streams your camera to your PC.
-        NSMicrophoneUsageDescription: LensLink can stream microphone audio to your PC.
-        NSLocalNetworkUsageDescription: LensLink streams video to your PC over your local network.
+        NSCameraUsageDescription: CloudeCam streams your camera to your PC.
+        NSMicrophoneUsageDescription: CloudeCam can stream microphone audio to your PC.
+        NSLocalNetworkUsageDescription: CloudeCam streams video to your PC over your local network.
         NSPhotoLibraryUsageDescription: Pick a background image for background replacement.
         NSBonjourServices:
-          - _lenslink._tcp
+          - _cloudecam._tcp
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: app.lenslink.camera
+        PRODUCT_BUNDLE_IDENTIFIER: com.filmybro48.cloudecam
         GENERATE_INFOPLIST_FILE: NO
         TARGETED_DEVICE_FAMILY: "1"

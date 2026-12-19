@@ -9,9 +9,9 @@ struct VcamFrameHeader { uint32_t magic; uint32_t width; uint32_t height; uint32
 
 enum PacketType : uint8_t { PT_HELLO = 1, PT_VIDEO = 2, PT_CONTROL = 3 };
 
-constexpr uint16_t kPhonePort = 5566;
-constexpr uint16_t kVcamPort = 5577;          // loopback: app -> virtual camera source
+constexpr uint16_t kPhonePort = 5586;
+constexpr uint16_t kVcamPort = 5587;          // loopback: app -> virtual camera source
 constexpr uint32_t kVcamMagic = 0x314B4C4C;   // 'LLK1'
 
-// {5D0F2E74-3B1C-4C46-9A7E-6A1E2C9B7F10}
-#define LENSLINK_CLSID_STR L"{5D0F2E74-3B1C-4C46-9A7E-6A1E2C9B7F10}"
+// {1C72C19C-2506-41E8-8CF3-DE18D22EAF4F}
+#define CLOUDECAM_CLSID_STR L"{1C72C19C-2506-41E8-8CF3-DE18D22EAF4F}"

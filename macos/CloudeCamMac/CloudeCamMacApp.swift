@@ -1,11 +1,11 @@
 import SwiftUI
 
 @main
-struct LensLinkMacApp: App {
+struct CloudeCamMacApp: App {
     @StateObject private var receiver = Receiver()
 
     var body: some Scene {
-        WindowGroup("LensLink") {
+        WindowGroup("CloudeCam") {
             ContentView()
                 .environmentObject(receiver)
                 .frame(minWidth: 720, minHeight: 460)

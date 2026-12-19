@@ -19,6 +19,13 @@ inline SOCKET OpenDaemon() {
     return s;
 }
 
+inline bool DaemonReachable() {
+    SOCKET s = OpenDaemon();
+    if (s == INVALID_SOCKET) return false;
+    closesocket(s);
+    return true;
+}
+
 inline bool RecvAll(SOCKET s, void* buf, int len) {
     char* p = (char*)buf;
     while (len > 0) {
@@ -34,7 +41,7 @@ inline bool Request(SOCKET s, const std::string& body, std::string& reply) {
     std::string xml =
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?><!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
         "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\"><plist version=\"1.0\"><dict>" + body +
-        "<key>ClientVersionString</key><string>lenslink</string><key>ProgName</key><string>lenslink</string>"
+        "<key>ClientVersionString</key><string>cloudecam</string><key>ProgName</key><string>cloudecam</string>"
         "</dict></plist>";
     uint32_t hdr[4] = { (uint32_t)(16 + xml.size()), 1, 8, tag++ };
     if (send(s, (const char*)hdr, 16, 0) != 16) return false;

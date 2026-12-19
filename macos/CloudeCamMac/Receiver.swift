@@ -3,9 +3,9 @@ import AVFoundation
 import SwiftUI
 import Darwin
 
-/// Connects to the iPhone (USB through usbmuxd, or Wi-Fi by IP), reads LensLink packets and feeds the video pipeline.
+/// Connects to the iPhone (USB through usbmuxd, or Wi-Fi by IP), reads CloudeCam packets and feeds the video pipeline.
 final class Receiver: ObservableObject {
-    @Published var status = "Searching for iPhone (plug in via USB and open LensLink)..."
+    @Published var status = "Searching for iPhone (plug in via USB and open CloudeCam)..."
     @Published var streamInfo = ""
     @Published var wifiHost = ""
 
@@ -13,11 +13,11 @@ final class Receiver: ObservableObject {
     private var thread: Thread?
     private var running = true
     private var wifiRequested = false
-    private let phonePort: UInt16 = 5566
+    private let phonePort: UInt16 = 5586
 
     init() {
         thread = Thread { [weak self] in self?.loop() }
-        thread?.name = "lenslink.receiver"
+        thread?.name = "cloudecam.receiver"
         thread?.start()
     }
 
@@ -140,8 +140,8 @@ enum Usbmux {
 
     private static func request(_ fd: Int32, _ dict: [String: Any]) -> [String: Any]? {
         var d = dict
-        d["ClientVersionString"] = "lenslink"
-        d["ProgName"] = "lenslink"
+        d["ClientVersionString"] = "cloudecam"
+        d["ProgName"] = "cloudecam"
         guard let body = try? PropertyListSerialization.data(fromPropertyList: d, format: .xml, options: 0) else { return nil }
         var header = [UInt32(16 + body.count), 1, 8, 1].map { $0.littleEndian }
         let h = Data(bytes: &header, count: 16)

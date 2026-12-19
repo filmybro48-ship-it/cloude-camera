@@ -22,7 +22,9 @@ enum Lens: String, CaseIterable, Identifiable {
     func device(cinematic: Bool) -> AVCaptureDevice? {
         if cinematic {
             switch self {
-            case .front: return AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .front)
+            case .front:
+                return AVCaptureDevice.default(.builtInTrueDepthCamera, for: .video, position: .front)
+                    ?? AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .front)
             case .backWide: return AVCaptureDevice.default(.builtInDualWideCamera, for: .video, position: .back)
             default: return nil
             }
@@ -53,13 +55,14 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     var onHardwareZoom: ((Double) -> Void)?
     var onHardwareAperture: ((Double) -> Void)?
 
-    private let sessionQueue = DispatchQueue(label: "lenslink.session")
-    private let frameQueue = DispatchQueue(label: "lenslink.frames", qos: .userInteractive)
+    private let sessionQueue = DispatchQueue(label: "cloudecam.session")
+    private let frameQueue = DispatchQueue(label: "cloudecam.frames", qos: .userInteractive)
     private let output = AVCaptureVideoDataOutput()
     private let metadataOutput = AVCaptureMetadataOutput()
     private var input: AVCaptureDeviceInput?
     private(set) var device: AVCaptureDevice?
     private var controlsInstalled = false
+    private var stabilization: AVCaptureVideoStabilizationMode = .auto
 
     func requestAccess(_ done: @escaping (Bool) -> Void) {
         AVCaptureDevice.requestAccess(for: .video) { ok in DispatchQueue.main.async { done(ok) } }
@@ -108,6 +111,7 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
                     let d = CMTime(value: 1, timescale: CMTimeScale(fps))
                     dev.activeVideoMinFrameDuration = d
                     dev.activeVideoMaxFrameDuration = d
+                    if dev.activeFormat.supportedColorSpaces.contains(.sRGB) { dev.activeColorSpace = .sRGB }
                     dev.unlockForConfiguration()
                     ok = true
                 } catch {}
@@ -133,8 +137,8 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
                     conn.automaticallyAdjustsVideoMirroring = false
                     conn.isVideoMirrored = mirrored
                 }
-                if cinematicActive, conn.isVideoStabilizationSupported {
-                    conn.preferredVideoStabilizationMode = .cinematicExtendedEnhanced
+                if conn.isVideoStabilizationSupported {
+                    conn.preferredVideoStabilizationMode = cinematicActive ? .cinematicExtendedEnhanced : self.stabilization
                 }
             }
             self.session.commitConfiguration()
@@ -159,14 +163,17 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
 
     // MARK: formats
 
-    private static func is420(_ f: AVCaptureDevice.Format) -> Bool {
-        CMFormatDescriptionGetMediaSubType(f.formatDescription) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+    /// Cinematic formats are often 10-bit HDR (x420); the capture output converts them to 8-bit NV12 for us.
+    private static func usable(_ f: AVCaptureDevice.Format, cinematic: Bool) -> Bool {
+        let t = CMFormatDescriptionGetMediaSubType(f.formatDescription)
+        if t == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange || t == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange { return true }
+        return cinematic && t == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
     }
 
     static func bestFormat(_ dev: AVCaptureDevice, mode: VideoMode, fps: Int, cinematic: Bool) -> AVCaptureDevice.Format? {
         let candidates = dev.formats.filter { f in
             let d = CMVideoFormatDescriptionGetDimensions(f.formatDescription)
-            return Int(d.width) == mode.width && Int(d.height) == mode.height && is420(f)
+            return Int(d.width) == mode.width && Int(d.height) == mode.height && usable(f, cinematic: cinematic)
                 && f.videoSupportedFrameRateRanges.contains { $0.maxFrameRate >= Double(fps) }
                 && (!cinematic || f.isCinematicVideoCaptureSupported)
         }
@@ -178,7 +185,7 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     static func availableModes(lens: Lens, cinematic: Bool) -> [ModeOption] {
         guard let dev = lens.device(cinematic: cinematic) else { return [] }
         var best: [VideoMode: Double] = [:]
-        for f in dev.formats where is420(f) {
+        for f in dev.formats where usable(f, cinematic: cinematic) {
             if cinematic && !f.isCinematicVideoCaptureSupported { continue }
             let d = CMVideoFormatDescriptionGetDimensions(f.formatDescription)
             guard d.height >= 720, abs(Double(d.width) / Double(d.height) - 16.0 / 9.0) < 0.02 else { continue }
@@ -191,6 +198,36 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
             let opts = [24, 30, 60, 120].filter { Double($0) <= maxFps + 0.5 }
             return ModeOption(mode: m, fps: opts.isEmpty ? [30] : opts)
         }
+    }
+
+    // MARK: native-camera extras
+
+    func setStabilization(_ mode: AVCaptureVideoStabilizationMode) {
+        sessionQueue.async {
+            self.stabilization = mode
+            if let conn = self.output.connection(with: .video), conn.isVideoStabilizationSupported,
+               !(self.input?.isCinematicVideoCaptureEnabled ?? false) {
+                conn.preferredVideoStabilizationMode = mode
+            }
+        }
+    }
+
+    func setLowLightBoost(_ on: Bool) {
+        withDevice { d in if d.isLowLightBoostSupported { d.automaticallyEnablesLowLightBoostWhenAvailable = on } }
+    }
+
+    func setVideoHDR(_ on: Bool) {
+        withDevice { d in
+            guard d.activeFormat.isVideoHDRSupported else { return }
+            d.automaticallyAdjustsVideoHDREnabled = false
+            d.isVideoHDREnabled = on
+        }
+    }
+
+    /// Front camera Center Stage (auto-framing), controlled by the app.
+    func setCenterStage(_ on: Bool) {
+        AVCaptureDevice.centerStageControlMode = .cooperative
+        AVCaptureDevice.isCenterStageEnabled = on
     }
 
     // MARK: manual controls

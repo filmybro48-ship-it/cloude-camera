@@ -25,21 +25,21 @@ jobs:
         working-directory: macos
         run: |
           set -o pipefail
-          xcodebuild -project LensLinkMac.xcodeproj -scheme LensLinkMac -configuration Release \
+          xcodebuild -project CloudeCamMac.xcodeproj -scheme CloudeCamMac -configuration Release \
             -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
             build | tee build.log | tail -n 80
 
       - name: Ad-hoc sign and zip
         working-directory: macos
         run: |
-          APP=build/Build/Products/Release/LensLinkMac.app
+          APP=build/Build/Products/Release/CloudeCamMac.app
           codesign --force --deep -s - "$APP"
-          ditto -c -k --keepParent "$APP" LensLink-macOS.zip
+          ditto -c -k --keepParent "$APP" CloudeCam-macOS.zip
 
       - uses: actions/upload-artifact@v4
         with:
-          name: LensLink-macOS
-          path: macos/LensLink-macOS.zip
+          name: CloudeCam-macOS
+          path: macos/CloudeCam-macOS.zip
 
       - name: Publish to the 'latest' release
         if: github.ref == 'refs/heads/main'
@@ -47,4 +47,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create latest --title "Latest build" --notes "Newest builds of every app. Download the file for your device below." --target main || true
-          gh release upload latest macos/LensLink-macOS.zip --clobber
+          gh release upload latest macos/CloudeCam-macOS.zip --clobber

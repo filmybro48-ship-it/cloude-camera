@@ -1,13 +1,13 @@
-# LensLink
+# CloudeCam
 
 Use your iPhone as a high-quality webcam on Windows 11. Original code, written from scratch.
 
 ```
 iPhone (SwiftUI)                                   Windows 11 PC
- AVFoundation camera -> Vision/CoreImage effects     LensLink.exe
+ AVFoundation camera -> Vision/CoreImage effects     CloudeCam.exe
    -> VideoToolbox H.264 -> Network.framework  ==USB(usbmux)/Wi-Fi==>  usbmux/TCP client
                                                       -> Media Foundation H.264 decoder
-                                                      -> loopback -> lenslink_vcam.dll
+                                                      -> loopback -> cloudecam_vcam.dll
                                                          (Media Foundation virtual camera)
                                                       -> Zoom / Teams / Meet / OBS / Camera app
 ```
@@ -19,18 +19,18 @@ Easiest: open the repo's **Releases** page -> "Latest build" and download the fi
 
 Every push builds both apps in GitHub Actions (Actions tab -> latest run -> Artifacts):
 
-* `LensLink-windows.zip` - `LensLink.exe`, `lenslink_vcam.dll`
-* `LensLink-unsigned.ipa` - unsigned; sign with Sideloadly or AltStore using a free Apple ID (re-sign every 7 days)
+* `CloudeCam-windows.zip` - `CloudeCam.exe`, `cloudecam_vcam.dll`
+* `CloudeCam-unsigned.ipa` - unsigned; sign with Sideloadly or AltStore using a free Apple ID (re-sign every 7 days)
 
 ## Install
 
-**Windows 11 (22000+)**: install *Apple Devices* from the Microsoft Store (needed for USB), run `LensLink.exe`.
-The first run asks for admin once to copy the camera DLL to `C:\Program Files\LensLink` and register it.
+**Windows 11 (22000+)**: install *Apple Devices* from the Microsoft Store (needed for USB), run `CloudeCam.exe`.
+The first run asks for admin once to copy the camera DLL to `C:\Program Files\CloudeCam` and register it.
 
-**iPhone**: sideload the ipa, open LensLink, allow camera and local network, plug in USB (tap Trust) or use the same Wi-Fi
+**iPhone**: sideload the ipa, open CloudeCam, allow camera and local network, plug in USB (tap Trust) or use the same Wi-Fi
 and type the phone's IP in the Windows app.
 
-In your video app pick the camera named **LensLink Camera**.
+In your video app pick the camera named **Cloude Camera**.
 
 ## Features
 

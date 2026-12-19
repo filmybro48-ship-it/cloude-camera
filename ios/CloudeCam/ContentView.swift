@@ -90,6 +90,14 @@ struct ContentView: View {
                     slider("Aperture f/\(String(format: "%.1f", e.aperture))", $e.aperture, e.apertureRange)
                 }
 
+                Picker("Stabilization", selection: $e.stabilization) {
+                    Text("Auto").tag(0); Text("Std").tag(1); Text("Cinematic").tag(2); Text("Off").tag(3)
+                }.pickerStyle(.segmented)
+                HStack {
+                    Toggle("Low light", isOn: $e.lowLightBoost)
+                    Toggle("HDR", isOn: $e.videoHDR)
+                    if e.lens == .front { Toggle("Center Stage", isOn: $e.centerStage) }
+                }.font(.footnote)
                 slider("Zoom \(String(format: "%.1f", e.zoom))x", $e.zoom, 1...10)
                 slider("Exposure \(String(format: "%+.1f", e.exposureBias)) EV", $e.exposureBias, -3...3)
                 HStack {

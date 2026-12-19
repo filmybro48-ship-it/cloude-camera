@@ -1,6 +1,6 @@
-// LensLink Camera: Media Foundation virtual camera media source (Windows 11).
-// Loaded by the Windows Frame Server. Receives NV12 1920x1080 frames from LensLink.exe
-// over loopback TCP (127.0.0.1:5577) and hands them to the camera pipeline at 30 fps.
+// Cloude Camera: Media Foundation virtual camera media source (Windows 11).
+// Loaded by the Windows Frame Server. Receives NV12 1920x1080 frames from CloudeCam.exe
+// over loopback TCP (127.0.0.1:5587) and hands them to the camera pipeline at 30 fps.
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
@@ -27,8 +27,8 @@ using Microsoft::WRL::ComPtr;
 
 static HMODULE g_module;
 static std::atomic<long> g_objects{0};
-static const CLSID CLSID_LensLinkSource =
-    { 0x5d0f2e74, 0x3b1c, 0x4c46, { 0x9a, 0x7e, 0x6a, 0x1e, 0x2c, 0x9b, 0x7f, 0x10 } };
+static const CLSID CLSID_CloudeCamSource =
+    { 0x1c72c19c, 0x2506, 0x41e8, { 0x8c, 0xf3, 0xde, 0x18, 0xd2, 0x2e, 0xaf, 0x4f } };
 
 BOOL APIENTRY DllMain(HMODULE m, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) { g_module = m; DisableThreadLibraryCalls(m); }
@@ -382,7 +382,7 @@ public:
 static Factory g_factory;
 
 STDAPI DllGetClassObject(REFCLSID clsid, REFIID riid, LPVOID* ppv) {
-    if (clsid != CLSID_LensLinkSource) return CLASS_E_CLASSNOTAVAILABLE;
+    if (clsid != CLSID_CloudeCamSource) return CLASS_E_CLASSNOTAVAILABLE;
     return g_factory.QueryInterface(riid, ppv);
 }
 
@@ -391,11 +391,11 @@ STDAPI DllCanUnloadNow() { return g_objects == 0 ? S_OK : S_FALSE; }
 STDAPI DllRegisterServer() {
     wchar_t path[MAX_PATH];
     GetModuleFileNameW(g_module, path, MAX_PATH);
-    std::wstring key = L"Software\\Classes\\CLSID\\" LENSLINK_CLSID_STR;
+    std::wstring key = L"Software\\Classes\\CLSID\\" CLOUDECAM_CLSID_STR;
     HKEY k;
     if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, key.c_str(), 0, nullptr, 0, KEY_WRITE | KEY_WOW64_64KEY, nullptr, &k, nullptr) != ERROR_SUCCESS)
         return E_ACCESSDENIED;
-    const wchar_t* name = L"LensLink Camera Source";
+    const wchar_t* name = L"Cloude Camera Source";
     RegSetValueExW(k, nullptr, 0, REG_SZ, (const BYTE*)name, (DWORD)((wcslen(name) + 1) * 2));
     RegCloseKey(k);
     key += L"\\InprocServer32";
@@ -409,7 +409,7 @@ STDAPI DllRegisterServer() {
 }
 
 STDAPI DllUnregisterServer() {
-    std::wstring key = L"Software\\Classes\\CLSID\\" LENSLINK_CLSID_STR;
+    std::wstring key = L"Software\\Classes\\CLSID\\" CLOUDECAM_CLSID_STR;
     RegDeleteTreeW(HKEY_LOCAL_MACHINE, key.c_str());
     return S_OK;
 }

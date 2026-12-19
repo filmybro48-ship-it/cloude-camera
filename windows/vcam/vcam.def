@@ -1,4 +1,4 @@
-LIBRARY lenslink_vcam
+LIBRARY cloudecam_vcam
 EXPORTS
     DllGetClassObject   PRIVATE
     DllCanUnloadNow     PRIVATE
