@@ -5,6 +5,9 @@ on:
     paths: ['windows/**', '.github/workflows/windows.yml']
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: windows-latest
@@ -32,3 +35,11 @@ jobs:
             LensLink-windows.zip
             dist/LensLink.exe
             dist/lenslink_vcam.dll
+
+      - name: Publish to the 'latest' release
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create latest --title "Latest build" --notes "Newest builds of every app. Download the file for your device below." --target main || true
+          gh release upload latest LensLink-windows.zip --clobber

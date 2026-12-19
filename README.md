@@ -14,6 +14,9 @@ iPhone (SwiftUI)                                   Windows 11 PC
 
 ## Download builds
 
+Easiest: open the repo's **Releases** page -> "Latest build" and download the files there.
+
+
 Every push builds both apps in GitHub Actions (Actions tab -> latest run -> Artifacts):
 
 * `LensLink-windows.zip` - `LensLink.exe`, `lenslink_vcam.dll`
