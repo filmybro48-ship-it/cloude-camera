@@ -7,7 +7,7 @@ struct PacketHeader { uint8_t type; uint8_t flags; uint16_t reserved; uint32_t l
 struct VcamFrameHeader { uint32_t magic; uint32_t width; uint32_t height; uint32_t reserved; uint64_t pts; };
 #pragma pack(pop)
 
-enum PacketType : uint8_t { PT_HELLO = 1, PT_VIDEO = 2, PT_CONTROL = 3 };
+enum PacketType : uint8_t { PT_HELLO = 1, PT_VIDEO = 2, PT_CONTROL = 3, PT_STATE = 4 };
 
 constexpr uint16_t kPhonePort = 5586;
 constexpr uint16_t kVcamPort = 5587;          // loopback: app -> virtual camera source

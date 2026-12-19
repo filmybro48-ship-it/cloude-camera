@@ -5,6 +5,7 @@ enum PacketType: UInt8 {
     case hello = 1
     case video = 2
     case control = 3
+    case state = 4
 }
 
 enum VideoCodec: String, CaseIterable, Identifiable {

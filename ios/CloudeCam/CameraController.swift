@@ -18,16 +18,17 @@ enum Lens: String, CaseIterable, Identifiable {
     }
     var position: AVCaptureDevice.Position { self == .front ? .front : .back }
 
-    /// Cinematic Video capture (iOS 26) is only offered on the back Dual Wide and the front TrueDepth camera.
+    /// Cinematic Video capture (iOS 26): pick whichever candidate camera actually reports Cinematic-capable formats.
     func device(cinematic: Bool) -> AVCaptureDevice? {
         if cinematic {
+            let types: [AVCaptureDevice.DeviceType]
             switch self {
-            case .front:
-                return AVCaptureDevice.default(.builtInTrueDepthCamera, for: .video, position: .front)
-                    ?? AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .front)
-            case .backWide: return AVCaptureDevice.default(.builtInDualWideCamera, for: .video, position: .back)
+            case .front: types = [.builtInTrueDepthCamera, .builtInWideAngleCamera]
+            case .backWide: types = [.builtInDualWideCamera, .builtInTripleCamera, .builtInWideAngleCamera]
             default: return nil
             }
+            let devs = types.compactMap { AVCaptureDevice.default($0, for: .video, position: position) }
+            return devs.first(where: { d in d.formats.contains { $0.isCinematicVideoCaptureSupported } }) ?? devs.first
         }
         return AVCaptureDevice.default(deviceType, for: .video, position: position)
     }
@@ -73,6 +74,7 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         var cinematicActive: Bool
         var apertureRange: ClosedRange<Float>?
         var apertureDefault: Float?
+        var diag = ""
     }
 
     func configure(lens: Lens, cinematic: Bool, mode: VideoMode, fps: Int,
@@ -105,6 +107,10 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
                 if self.session.canAddOutput(self.output) { self.session.addOutput(self.output) }
             }
 
+            if cinematic && lens == .front {   // Center Stage crops the sensor and can hide Cinematic formats
+                AVCaptureDevice.centerStageControlMode = .cooperative
+                AVCaptureDevice.isCenterStageEnabled = false
+            }
             var ok = false
             if let fmt = Self.bestFormat(dev, mode: mode, fps: fps, cinematic: cinematic) {
                 do {
@@ -165,7 +171,12 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
                     newInput.simulatedAperture = f.defaultSimulatedAperture
                 }
             }
-            finish(Result(ok: ok, cinematicActive: cinematicActive, apertureRange: range, apertureDefault: def))
+            var diag = ""
+            if cinematic && !cinematicActive {
+                let n = dev.formats.filter { $0.isCinematicVideoCaptureSupported }.count
+                diag = "\(dev.localizedName): \(n) Cinematic formats, active format supports=\(dev.activeFormat.isCinematicVideoCaptureSupported) \(CMVideoFormatDescriptionGetDimensions(dev.activeFormat.formatDescription).width)w"
+            }
+            finish(Result(ok: ok, cinematicActive: cinematicActive, apertureRange: range, apertureDefault: def, diag: diag))
         }
     }
 
@@ -177,7 +188,7 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     private static func usable(_ f: AVCaptureDevice.Format, cinematic: Bool) -> Bool {
         let t = CMFormatDescriptionGetMediaSubType(f.formatDescription)
         if t == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange || t == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange { return true }
-        return cinematic && t == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+        return cinematic && (t == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange || t == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange)
     }
 
     static func bestFormat(_ dev: AVCaptureDevice, mode: VideoMode, fps: Int, cinematic: Bool) -> AVCaptureDevice.Format? {

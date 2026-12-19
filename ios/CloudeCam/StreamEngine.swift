@@ -1,6 +1,7 @@
 import SwiftUI
 import AVFoundation
 import CoreImage
+import Combine
 
 /// Glues camera -> effects -> encoder -> network, and exposes UI state.
 final class StreamEngine: ObservableObject {
@@ -57,6 +58,9 @@ final class StreamEngine: ObservableObject {
     private let server = TransportServer()
     private var started = false
     private var suppress = false
+    private var bag = Set<AnyCancellable>()
+    private var statePending = false
+    private var lastDiag = ""
 
     var addresses: [String] { TransportServer.localIPv4Addresses() }
     var fpsOptions: [Int] { options.first(where: { $0.mode == mode })?.fps ?? [30] }
@@ -80,6 +84,7 @@ final class StreamEngine: ObservableObject {
         server.onConnect = { [weak self] in
             DispatchQueue.main.async { self?.connected = true; self?.status = "PC connected" }
             self?.sendHello()
+            DispatchQueue.main.async { self?.sendState() }
             self?.encoder.requestKeyFrame()
         }
         server.onDisconnect = { [weak self] in
@@ -88,10 +93,27 @@ final class StreamEngine: ObservableObject {
         server.onControl = { [weak self] data in
             guard let s = String(data: data, encoding: .utf8) else { return }
             if s.contains("\"keyframe\"") { self?.encoder.requestKeyFrame() }
-            if s.contains("\"codec\"") && s.contains("h264") {
+            if s.contains("\"codec\"") && s.contains("h264") && !s.contains("\"set\"") {
                 DispatchQueue.main.async { self?.codec = .h264 }
             }
+            if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let cmd = obj["cmd"] as? String {
+                DispatchQueue.main.async {
+                    switch cmd {
+                    case "set": if let k = obj["key"] as? String, let v = obj["value"] { self?.applyRemote(k, v) }
+                    case "focus": if let x = obj["x"] as? Double, let y = obj["y"] as? Double { self?.tapFocus(CGPoint(x: x, y: y)) }
+                    case "state": self?.sendState()
+                    default: break
+                    }
+                }
+            }
         }
+        objectWillChange
+            .sink { [weak self] _ in
+                guard let self, !self.statePending else { return }
+                self.statePending = true
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { self.statePending = false; self.sendState() }
+            }.store(in: &bag)
         camera.requestAccess { [weak self] ok in
             guard let self else { return }
             if ok {
@@ -145,7 +167,8 @@ final class StreamEngine: ObservableObject {
                 self.aperture = Double(r.apertureDefault ?? range.lowerBound)
             }
             if self.cinematic && !r.cinematicActive && r.ok {
-                self.status = "Cinematic OFF: iOS refused it for \(self.lens.rawValue) \(self.mode.label)@\(self.fps) - try 30 fps"
+                self.lastDiag = r.diag
+                self.status = "Cinematic OFF: iOS refused it for \(self.lens.rawValue) \(self.mode.label)@\(self.fps) [\(r.diag)]"
             } else if r.cinematicActive { self.status = "Cinematic ON" }
             if !r.ok { self.status = "\(self.lens.rawValue) can't do \(self.mode.label)@\(self.fps)"; return }
             self.reconfigureEncoder()
@@ -201,5 +224,74 @@ final class StreamEngine: ObservableObject {
     func clearLUT() {
         effects.update { $0.lut = nil }
         lutName = nil
+    }
+
+    // MARK: remote control from the PC app
+
+    private func num(_ v: Any) -> Double? {
+        if let d = v as? Double { return d }
+        if let i = v as? Int { return Double(i) }
+        if let b = v as? Bool { return b ? 1 : 0 }
+        if let s = v as? String { return Double(s) }
+        return nil
+    }
+
+    func applyRemote(_ key: String, _ v: Any) {
+        let n = num(v)
+        let b = (n ?? 0) != 0
+        switch key {
+        case "lens": if let s = v as? String, let l = Lens(rawValue: s) { lens = l }
+        case "cinematic": cinematic = b
+        case "mode":
+            if let s = v as? String, let o = options.first(where: { $0.mode.id == s }) { mode = o.mode }
+        case "fps": if let n { let f = Int(n); if fpsOptions.contains(f) { fps = f } }
+        case "codec": if let s = v as? String { codec = (s == "H.264") ? .h264 : .hevc }
+        case "autoBitrate": autoBitrate = b
+        case "bitrate": if let n { bitrateMbps = n }
+        case "stab": if let n { stabilization = max(0, min(3, Int(n))) }
+        case "lowLight": lowLightBoost = b
+        case "hdr": videoHDR = b
+        case "centerStage": centerStage = b
+        case "zoom": if let n { zoom = n }
+        case "torch": torch = b
+        case "ev": if let n { exposureBias = n }
+        case "manualExp": manualExposure = b
+        case "iso": if let n { iso = n }
+        case "shutter": if let n { shutterDenominator = n }
+        case "manualFocus": manualFocus = b
+        case "focus": if let n { focusPosition = n }
+        case "manualWB": manualWB = b
+        case "kelvin": if let n { kelvin = n }
+        case "aperture": if let n { aperture = n }
+        case "rot180": rotate180 = b
+        case "mirror": mirrored = b
+        case "bg": if let s = v as? String, let m = BackgroundMode(rawValue: s) { background = m }
+        case "blur": if let n { blurRadius = n }
+        case "bright": if let n { brightness = n }
+        case "sat": if let n { saturation = n }
+        default: break
+        }
+    }
+
+    /// Full snapshot of every control so the PC app can mirror the phone UI.
+    func sendState() {
+        guard server.isConnected else { return }
+        let d: [String: Any] = [
+            "lens": lens.rawValue, "lenses": Lens.allCases.map(\.rawValue),
+            "cinematic": cinematic, "cinematicActive": cinematicActive,
+            "mode": mode.id, "modes": options.map { $0.mode.id }, "modeLabels": options.map { $0.mode.label },
+            "fps": fps, "fpsOptions": fpsOptions,
+            "codec": codec.rawValue, "autoBitrate": autoBitrate, "bitrate": bitrateMbps, "effBitrate": effectiveBitrateMbps,
+            "stab": stabilization, "lowLight": lowLightBoost, "hdr": videoHDR, "centerStage": centerStage,
+            "zoom": zoom, "torch": torch, "ev": exposureBias,
+            "manualExp": manualExposure, "iso": iso, "shutter": shutterDenominator,
+            "manualFocus": manualFocus, "focus": focusPosition, "manualWB": manualWB, "kelvin": kelvin,
+            "aperture": aperture, "apMin": apertureRange.lowerBound, "apMax": apertureRange.upperBound,
+            "rot180": rotate180, "mirror": mirrored,
+            "bg": background.rawValue, "blur": blurRadius, "bright": brightness, "sat": saturation,
+            "status": status,
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: d) else { return }
+        server.send(makePacket(type: .state, payload: data), droppable: false)
     }
 }

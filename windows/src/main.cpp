@@ -3,6 +3,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <windowsx.h>
 #include <shellapi.h>
 #include <windns.h>
 #include <mfapi.h>
@@ -23,6 +24,7 @@
 #include "bridge.h"
 #include "lan_scan.h"
 #include "softcam_out.h"
+#include "controls.h"
 
 namespace {
 
@@ -39,6 +41,14 @@ ComPtr<IMFVirtualCamera> g_vcam;
 
 constexpr int ID_CONNECT = 101;
 constexpr UINT WM_STATUS = WM_APP + 1;
+constexpr UINT WM_STATE = WM_APP + 2;
+constexpr UINT WM_LINK = WM_APP + 3;
+constexpr int PV_X = 10, PV_Y = 34, PV_W = 640, PV_H = 360;
+HWND g_phoneStatus;
+std::string g_stateJson;
+SOCKET g_sock = INVALID_SOCKET;
+std::mutex g_sendMutex;
+bool g_rot180 = false, g_mirror = false;
 
 void SetStatus(const std::wstring& s) {
     {
@@ -108,8 +118,14 @@ bool RecvAll(SOCKET s, void* buf, int len) {
 }
 
 bool SendControl(SOCKET s, const char* json) {
+    std::lock_guard<std::mutex> lk(g_sendMutex);
     PacketHeader h{ PT_CONTROL, 0, 0, (uint32_t)strlen(json) };
     return send(s, (const char*)&h, sizeof(h), 0) == sizeof(h) && send(s, json, (int)h.length, 0) == (int)h.length;
+}
+
+void SendToPhone(const std::string& json) {
+    SOCKET s = g_sock;
+    if (s != INVALID_SOCKET) SendControl(s, json.c_str());
 }
 
 int JsonInt(const std::string& j, const char* key, int def) {
@@ -129,8 +145,11 @@ std::string JsonStr(const std::string& j, const char* key, const char* def) {
 
 void RunSession(SOCKET s, const std::wstring& via) {
     VideoDecoder dec;
+    g_sock = s;
+    if (g_hwnd) PostMessage(g_hwnd, WM_LINK, 1, 0);
     SetStatus(L"Connected via " + via + L" - waiting for video");
     SendControl(s, "{\"cmd\":\"keyframe\"}");
+    SendControl(s, "{\"cmd\":\"state\"}");
     std::vector<uint8_t> payload;
     int fails = 0;
     for (;;) {
@@ -158,6 +177,9 @@ void RunSession(SOCKET s, const std::wstring& via) {
                       std::to_wstring(hh) + L"@" + std::to_wstring(fps) + (dec.Accelerated() ? L" (GPU decode)" : L" (CPU decode)") +
                       L" via " + via);
             SendControl(s, "{\"cmd\":\"keyframe\"}");
+        } else if (h.type == PT_STATE) {
+            { std::lock_guard<std::mutex> lk(g_mutex); g_stateJson.assign((char*)payload.data(), payload.size()); }
+            if (g_hwnd) PostMessage(g_hwnd, WM_STATE, 0, 0);
         } else if (h.type == PT_VIDEO && payload.size() > 8 && dec.Ready()) {
             uint64_t pts; memcpy(&pts, payload.data(), 8);
             bool ok = dec.Decode(payload.data() + 8, payload.size() - 8, (int64_t)pts,
@@ -223,6 +245,8 @@ void NetworkThread() {
         int nd = 1; setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (char*)&nd, sizeof(nd));
         DWORD to = 8000; setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (char*)&to, sizeof(to));
         RunSession(s, via);
+        g_sock = INVALID_SOCKET;
+        if (g_hwnd) PostMessage(g_hwnd, WM_LINK, 0, 0);
         closesocket(s);
         SetStatus(L"Disconnected (no data from phone for 8s, or phone app closed) - reconnecting");
         Sleep(500);
@@ -279,12 +303,17 @@ bool StartVirtualCamera() {
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CREATE:
-        g_status = CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE, 10, 8, 890, 22, hwnd, nullptr, nullptr, nullptr);
-        CreateWindowW(L"STATIC", L"Manual IP (only if auto fails)", WS_CHILD | WS_VISIBLE, 10, 38, 200, 22, hwnd, nullptr, nullptr, nullptr);
-        g_ipEdit = CreateWindowW(L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER, 215, 36, 140, 24, hwnd, nullptr, nullptr, nullptr);
-        CreateWindowW(L"BUTTON", L"Connect Wi-Fi", WS_CHILD | WS_VISIBLE, 365, 36, 110, 24, hwnd, (HMENU)ID_CONNECT, nullptr, nullptr);
+        g_status = CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE, 10, 8, 640, 22, hwnd, nullptr, nullptr, nullptr);
+        g_phoneStatus = CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE, 10, 398, 640, 36, hwnd, nullptr, nullptr, nullptr);
+        CreateWindowW(L"STATIC", L"Manual IP (only if auto fails)", WS_CHILD | WS_VISIBLE, 10, 442, 190, 22, hwnd, nullptr, nullptr, nullptr);
+        g_ipEdit = CreateWindowW(L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER, 205, 440, 140, 24, hwnd, nullptr, nullptr, nullptr);
+        CreateWindowW(L"BUTTON", L"Connect Wi-Fi", WS_CHILD | WS_VISIBLE, 355, 440, 110, 24, hwnd, (HMENU)ID_CONNECT, nullptr, nullptr);
         g_logEdit = CreateWindowW(L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
-                                  500, 72, 400, 270, hwnd, nullptr, nullptr, nullptr);
+                                  10, 472, 640, 250, hwnd, nullptr, nullptr, nullptr);
+        ctl::g_send = [](const std::string& j) { SendToPhone(j); };
+        CreateWindowW(L"STATIC", L"iPHONE CONTROLS (mirrors the phone app)", WS_CHILD | WS_VISIBLE, 670, 8, 400, 20, hwnd, nullptr, nullptr, nullptr);
+        ctl::Create(hwnd, GetModuleHandleW(nullptr), 670, 320, 34);
+        EnumChildWindows(hwnd, [](HWND c, LPARAM l) -> BOOL { SendMessageW(c, WM_SETFONT, l, TRUE); return TRUE; }, (LPARAM)GetStockObject(DEFAULT_GUI_FONT));
         SetTimer(hwnd, 1, 66, nullptr);
         return 0;
     case WM_COMMAND:
@@ -293,8 +322,44 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             std::wstring w(buf);
             { std::lock_guard<std::mutex> lk(g_mutex); g_wifiHost.assign(w.begin(), w.end()); }
             g_wifiRequested = !w.empty();
+        } else if (LOWORD(wp) >= ctl::kBaseId) {
+            ctl::OnCommand(LOWORD(wp), HIWORD(wp));
         }
         return 0;
+    case WM_HSCROLL:
+        ctl::OnScroll((HWND)lp, LOWORD(wp));
+        return 0;
+    case WM_LINK:
+        ctl::SetEnabled(wp != 0);
+        if (!wp) SetWindowTextW(g_phoneStatus, L"");
+        return 0;
+    case WM_STATE: {
+        std::string j;
+        { std::lock_guard<std::mutex> lk(g_mutex); j = g_stateJson; }
+        ctl::Update(j);
+        g_rot180 = ctl::Raw(j, "rot180") == "true";
+        g_mirror = ctl::Raw(j, "mirror") == "true";
+        std::string st = ctl::Raw(j, "status");
+        std::wstring w(st.begin(), st.end());
+        SetWindowTextW(g_phoneStatus, (L"Phone: " + w).c_str());
+        return 0;
+    }
+    case WM_LBUTTONDOWN: {   // tap-to-focus on the preview
+        int mx = GET_X_LPARAM(lp), my = GET_Y_LPARAM(lp);
+        std::vector<uint32_t> px; int pw = 0, ph = 0;
+        if (g_sock != INVALID_SOCKET && g_bridge.GetPreview(px, pw, ph)) {
+            double sc = std::min((double)PV_W / pw, (double)PV_H / ph);
+            double dw = pw * sc, dh = ph * sc, ox = PV_X + (PV_W - dw) / 2, oy = PV_Y + (PV_H - dh) / 2;
+            double x = (mx - ox) / dw, y = (my - oy) / dh;
+            if (x >= 0 && x <= 1 && y >= 0 && y <= 1) {
+                if (g_mirror) x = 1 - x;
+                if (g_rot180) { x = 1 - x; y = 1 - y; }
+                char b[128]; snprintf(b, sizeof(b), "{\"cmd\":\"focus\",\"x\":%.4f,\"y\":%.4f}", x, y);
+                SendToPhone(b);
+            }
+        }
+        return 0;
+    }
     case WM_STATUS: {
         std::wstring t, all;
         { std::lock_guard<std::mutex> lk(g_mutex); t = g_statusText; for (auto& l : g_log) all += l + L"\r\n"; }
@@ -303,15 +368,23 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         SendMessage(g_logEdit, EM_LINESCROLL, 0, 100000);
         return 0;
     }
-    case WM_TIMER:
-        InvalidateRect(hwnd, nullptr, FALSE);
+    case WM_TIMER: {
+        RECT r{ PV_X, PV_Y, PV_X + PV_W, PV_Y + PV_H };
+        InvalidateRect(hwnd, &r, FALSE);
         return 0;
+    }
     case WM_PAINT: {
         PAINTSTRUCT ps; HDC dc = BeginPaint(hwnd, &ps);
-        std::vector<uint32_t> px;
-        if (g_bridge.GetPreview(px)) {
-            BITMAPINFO bi{}; bi.bmiHeader = { sizeof(BITMAPINFOHEADER), 480, -270, 1, 32, BI_RGB };
-            StretchDIBits(dc, 10, 72, 480, 270, 0, 0, 480, 270, px.data(), &bi, DIB_RGB_COLORS, SRCCOPY);
+        std::vector<uint32_t> px; int pw = 0, ph = 0;
+        RECT area{ PV_X, PV_Y, PV_X + PV_W, PV_Y + PV_H };
+        FillRect(dc, &area, (HBRUSH)GetStockObject(BLACK_BRUSH));
+        if (g_bridge.GetPreview(px, pw, ph)) {
+            // keep the video's own aspect ratio (letterbox) - never stretch
+            double sc = std::min((double)PV_W / pw, (double)PV_H / ph);
+            int dw = (int)(pw * sc), dh = (int)(ph * sc);
+            BITMAPINFO bi{}; bi.bmiHeader = { sizeof(BITMAPINFOHEADER), pw, -ph, 1, 32, BI_RGB };
+            SetStretchBltMode(dc, HALFTONE);
+            StretchDIBits(dc, PV_X + (PV_W - dw) / 2, PV_Y + (PV_H - dh) / 2, dw, dh, 0, 0, pw, ph, px.data(), &bi, DIB_RGB_COLORS, SRCCOPY);
         }
         EndPaint(hwnd, &ps);
         return 0;
@@ -340,7 +413,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     wc.hCursor = LoadCursor(nullptr, IDC_ARROW); wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
     RegisterClassW(&wc);
     g_hwnd = CreateWindowW(L"CloudeCamWnd", L"CloudeCam", WS_OVERLAPPEDWINDOW & ~WS_THICKFRAME & ~WS_MAXIMIZEBOX,
-                           CW_USEDEFAULT, CW_USEDEFAULT, 930, 420, nullptr, nullptr, inst, nullptr);
+                           CW_USEDEFAULT, CW_USEDEFAULT, 1340, 790, nullptr, nullptr, inst, nullptr);
     ShowWindow(g_hwnd, show);
 
     g_bridge.Start();

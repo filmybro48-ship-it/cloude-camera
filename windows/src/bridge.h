@@ -49,10 +49,10 @@ public:
         cv_.notify_one();
     }
 
-    bool GetPreview(std::vector<uint32_t>& out) {
+    bool GetPreview(std::vector<uint32_t>& out, int& pw, int& ph) {
         std::lock_guard<std::mutex> lk(m_);
         if (preview_.empty()) return false;
-        out = preview_;
+        out = preview_; pw = pw_; ph = ph_;
         return true;
     }
 
@@ -66,13 +66,16 @@ public:
     }
 
 private:
-    void BuildPreview() {   // 480x270 BGRA, nearest sampling (m_ held)
-        preview_.resize(480 * 270);
+    void BuildPreview() {   // 640 wide, same aspect as the video, BGRA, nearest sampling (m_ held)
+        if ((frames_ & 1) && !preview_.empty()) return;   // every 2nd frame is plenty
+        pw_ = 640; ph_ = (int)((uint64_t)640 * h_ / w_) & ~1;
+        if (ph_ < 2) ph_ = 2;
+        preview_.resize((size_t)pw_ * ph_);
         const uint8_t* Y = latest_.data();
         const uint8_t* UV = Y + (size_t)w_ * h_;
-        for (int y = 0; y < 270; ++y)
-            for (int x = 0; x < 480; ++x) {
-                uint32_t sx = (uint32_t)((uint64_t)x * w_ / 480) & ~1u, sy = (uint32_t)((uint64_t)y * h_ / 270);
+        for (int y = 0; y < ph_; ++y)
+            for (int x = 0; x < pw_; ++x) {
+                uint32_t sx = (uint32_t)((uint64_t)x * w_ / pw_) & ~1u, sy = (uint32_t)((uint64_t)y * h_ / ph_);
                 int yy = Y[(size_t)sy * w_ + sx] - 16;
                 int u = UV[(size_t)(sy / 2) * w_ + sx] - 128;
                 int v = UV[(size_t)(sy / 2) * w_ + sx + 1] - 128;
@@ -80,7 +83,7 @@ private:
                 int g = (298 * yy - 100 * u - 208 * v + 128) >> 8;
                 int b = (298 * yy + 516 * u + 128) >> 8;
                 auto c = [](int t) { return (uint32_t)(t < 0 ? 0 : t > 255 ? 255 : t); };
-                preview_[y * 480 + x] = (c(r) << 16) | (c(g) << 8) | c(b);
+                preview_[(size_t)y * pw_ + x] = (c(r) << 16) | (c(g) << 8) | c(b);
             }
     }
 
@@ -140,6 +143,7 @@ private:
     std::vector<uint8_t> latest_;
     std::vector<uint32_t> preview_;
     uint32_t w_ = 0, h_ = 0;
+    int pw_ = 0, ph_ = 0;
     int64_t pts_ = 0;
     bool pending_ = false;
     uint64_t dropped_ = 0;

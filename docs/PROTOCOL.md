@@ -35,3 +35,9 @@ loopback TCP `127.0.0.1:5587`:
 ```
 u32 magic 'LLK1' | u32 width | u32 height | u32 reserved | u64 pts | NV12 (width*height*3/2)
 ```
+
+
+## Remote control (v1.1)
+
+- Type 4 `STATE` (phone -> PC): JSON snapshot of every control (lens, modes, fps, cinematic, aperture + range, zoom, exposure, focus, white balance, effects, status text). Sent on connect and ~150 ms after any change.
+- CONTROL (PC -> phone) additions: `{"cmd":"set","key":"zoom","value":2.0}`, `{"cmd":"focus","x":0.5,"y":0.5}`, `{"cmd":"state"}`.
