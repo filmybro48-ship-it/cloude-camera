@@ -48,7 +48,10 @@ HWND g_phoneStatus;
 std::string g_stateJson;
 SOCKET g_sock = INVALID_SOCKET;
 std::mutex g_sendMutex;
-bool g_rot180 = false, g_mirror = false;
+int g_angle = 0;
+bool g_mirror = false;
+HWND g_stats;
+std::atomic<uint64_t> g_rxPackets{0}, g_rxBytes{0}, g_decoded{0};
 
 void SetStatus(const std::wstring& s) {
     {
@@ -181,9 +184,11 @@ void RunSession(SOCKET s, const std::wstring& via) {
             { std::lock_guard<std::mutex> lk(g_mutex); g_stateJson.assign((char*)payload.data(), payload.size()); }
             if (g_hwnd) PostMessage(g_hwnd, WM_STATE, 0, 0);
         } else if (h.type == PT_VIDEO && payload.size() > 8 && dec.Ready()) {
+            g_rxPackets++; g_rxBytes += payload.size();
             uint64_t pts; memcpy(&pts, payload.data(), 8);
             bool ok = dec.Decode(payload.data() + 8, payload.size() - 8, (int64_t)pts,
                 [](const uint8_t* b, uint32_t st, uint32_t ph, uint32_t w, uint32_t hh, int64_t t) {
+                    g_decoded++;
                     g_bridge.Push(b, st, ph, w, hh, t);
                 });
             if (!ok && ++fails > 30) { SendControl(s, "{\"cmd\":\"keyframe\"}"); fails = 0; }
@@ -304,12 +309,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CREATE:
         g_status = CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE, 10, 8, 640, 22, hwnd, nullptr, nullptr, nullptr);
-        g_phoneStatus = CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE, 10, 398, 640, 36, hwnd, nullptr, nullptr, nullptr);
-        CreateWindowW(L"STATIC", L"Manual IP (only if auto fails)", WS_CHILD | WS_VISIBLE, 10, 442, 190, 22, hwnd, nullptr, nullptr, nullptr);
-        g_ipEdit = CreateWindowW(L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER, 205, 440, 140, 24, hwnd, nullptr, nullptr, nullptr);
-        CreateWindowW(L"BUTTON", L"Connect Wi-Fi", WS_CHILD | WS_VISIBLE, 355, 440, 110, 24, hwnd, (HMENU)ID_CONNECT, nullptr, nullptr);
+        g_stats = CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE, 10, 398, 640, 20, hwnd, nullptr, nullptr, nullptr);
+        g_phoneStatus = CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE, 10, 420, 640, 38, hwnd, nullptr, nullptr, nullptr);
+        CreateWindowW(L"STATIC", L"Manual IP (only if auto fails)", WS_CHILD | WS_VISIBLE, 10, 466, 190, 22, hwnd, nullptr, nullptr, nullptr);
+        g_ipEdit = CreateWindowW(L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER, 205, 464, 140, 24, hwnd, nullptr, nullptr, nullptr);
+        CreateWindowW(L"BUTTON", L"Connect Wi-Fi", WS_CHILD | WS_VISIBLE, 355, 464, 110, 24, hwnd, (HMENU)ID_CONNECT, nullptr, nullptr);
         g_logEdit = CreateWindowW(L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
-                                  10, 472, 640, 250, hwnd, nullptr, nullptr, nullptr);
+                                  10, 494, 640, 240, hwnd, nullptr, nullptr, nullptr);
         ctl::g_send = [](const std::string& j) { SendToPhone(j); };
         CreateWindowW(L"STATIC", L"iPHONE CONTROLS (mirrors the phone app)", WS_CHILD | WS_VISIBLE, 670, 8, 400, 20, hwnd, nullptr, nullptr, nullptr);
         ctl::Create(hwnd, GetModuleHandleW(nullptr), 670, 320, 34);
@@ -337,12 +343,15 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         std::string j;
         { std::lock_guard<std::mutex> lk(g_mutex); j = g_stateJson; }
         ctl::Update(j);
-        g_rot180 = ctl::Raw(j, "rot180") == "true";
+        g_angle = atoi(ctl::Raw(j, "angle").c_str()) & 3;
         g_mirror = ctl::Raw(j, "mirror") == "true";
         std::string st = ctl::Raw(j, "status");
         std::wstring w(st.begin(), st.end());
         std::string sa = ctl::Raw(j, "stabActive");
         w += L"  |  Stabilization active: " + std::wstring(sa.begin(), sa.end());
+        std::string cf = ctl::Raw(j, "capFps"), ef = ctl::Raw(j, "encFps"), ew = ctl::Raw(j, "encW"), eh = ctl::Raw(j, "encH");
+        std::string pf = "  |  phone capture " + cf + " / encode " + ef + " fps, stream " + ew + "x" + eh;
+        w += std::wstring(pf.begin(), pf.end());
         SetWindowTextW(g_phoneStatus, (L"Phone: " + w).c_str());
         return 0;
     }
@@ -355,7 +364,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             double x = (mx - ox) / dw, y = (my - oy) / dh;
             if (x >= 0 && x <= 1 && y >= 0 && y <= 1) {
                 if (g_mirror) x = 1 - x;
-                if (g_rot180) { x = 1 - x; y = 1 - y; }
+                double u = x, v = y;   // image -> sensor coordinates (undo the rotation)
+                if (g_angle == 1) { x = v; y = 1 - u; }
+                else if (g_angle == 2) { x = 1 - u; y = 1 - v; }
+                else if (g_angle == 3) { x = 1 - v; y = u; }
                 char b[128]; snprintf(b, sizeof(b), "{\"cmd\":\"focus\",\"x\":%.4f,\"y\":%.4f}", x, y);
                 SendToPhone(b);
             }
@@ -371,6 +383,18 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_TIMER: {
+        static DWORD t0 = GetTickCount(); static uint64_t p0 = 0, b0 = 0, d0 = 0, s0 = 0;
+        DWORD now = GetTickCount();
+        if (now - t0 >= 1000) {
+            double dt = (now - t0) / 1000.0;
+            uint64_t p = g_rxPackets, b = g_rxBytes, d = g_decoded, s = g_bridge.Sent();
+            wchar_t buf[256];
+            swprintf(buf, 256, L"PC receiving %.0f fps  %.1f Mbps  |  decoded %.0f fps  |  to virtual cam %.0f fps  |  %s",
+                     (p - p0) / dt, (b - b0) * 8.0 / dt / 1e6, (d - d0) / dt, (s - s0) / dt,
+                     g_sock != INVALID_SOCKET ? L"linked" : L"no phone");
+            SetWindowTextW(g_stats, buf);
+            p0 = p; b0 = b; d0 = d; s0 = s; t0 = now;
+        }
         RECT r{ PV_X, PV_Y, PV_X + PV_W, PV_Y + PV_H };
         InvalidateRect(hwnd, &r, FALSE);
         return 0;
@@ -378,16 +402,21 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_PAINT: {
         PAINTSTRUCT ps; HDC dc = BeginPaint(hwnd, &ps);
         std::vector<uint32_t> px; int pw = 0, ph = 0;
-        RECT area{ PV_X, PV_Y, PV_X + PV_W, PV_Y + PV_H };
-        FillRect(dc, &area, (HBRUSH)GetStockObject(BLACK_BRUSH));
+        HDC mem = CreateCompatibleDC(dc);
+        HBITMAP bmp = CreateCompatibleBitmap(dc, PV_W, PV_H);
+        HGDIOBJ old = SelectObject(mem, bmp);
+        RECT area{ 0, 0, PV_W, PV_H };
+        FillRect(mem, &area, (HBRUSH)GetStockObject(BLACK_BRUSH));
         if (g_bridge.GetPreview(px, pw, ph)) {
             // keep the video's own aspect ratio (letterbox) - never stretch
             double sc = std::min((double)PV_W / pw, (double)PV_H / ph);
             int dw = (int)(pw * sc), dh = (int)(ph * sc);
             BITMAPINFO bi{}; bi.bmiHeader = { sizeof(BITMAPINFOHEADER), pw, -ph, 1, 32, BI_RGB };
-            SetStretchBltMode(dc, HALFTONE);
-            StretchDIBits(dc, PV_X + (PV_W - dw) / 2, PV_Y + (PV_H - dh) / 2, dw, dh, 0, 0, pw, ph, px.data(), &bi, DIB_RGB_COLORS, SRCCOPY);
+            SetStretchBltMode(mem, HALFTONE);
+            StretchDIBits(mem, (PV_W - dw) / 2, (PV_H - dh) / 2, dw, dh, 0, 0, pw, ph, px.data(), &bi, DIB_RGB_COLORS, SRCCOPY);
         }
+        BitBlt(dc, PV_X, PV_Y, PV_W, PV_H, mem, 0, 0, SRCCOPY);   // one blit = no flicker
+        SelectObject(mem, old); DeleteObject(bmp); DeleteDC(mem);
         EndPaint(hwnd, &ps);
         return 0;
     }

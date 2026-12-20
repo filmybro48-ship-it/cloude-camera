@@ -57,6 +57,7 @@ public:
     }
 
     uint64_t Frames() const { return frames_; }
+    uint64_t Sent() const { return sent_; }
 
     bool CopyLatest(std::vector<uint8_t>& out, uint32_t& w, uint32_t& h, uint64_t& seq) {
         std::lock_guard<std::mutex> lk(m_);
@@ -122,6 +123,7 @@ private:
                 pending_ = false;
             }
             if (!SendAll(c, (const char*)&h, sizeof(h)) || !SendAll(c, (const char*)frame.data(), (int)frame.size())) return;
+            sent_++;
         }
     }
 
@@ -148,4 +150,5 @@ private:
     bool pending_ = false;
     uint64_t dropped_ = 0;
     std::atomic<uint64_t> frames_{0};
+    std::atomic<uint64_t> sent_{0};
 };

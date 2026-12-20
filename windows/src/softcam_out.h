@@ -50,12 +50,12 @@ private:
 
     void Run() {
         constexpr int W = 1920, H = 1080;
-        cam_ = create_(W, H, 30.0f);
+        cam_ = create_(W, H, 60.0f);
         std::vector<uint8_t> src, fit((size_t)W * H * 3 / 2), bgr((size_t)W * H * 3);
         uint64_t lastSeq = 0;
         auto next = std::chrono::steady_clock::now();
         while (running_) {
-            next += std::chrono::milliseconds(33);
+            next += std::chrono::microseconds(16667);
             std::this_thread::sleep_until(next);
             uint32_t sw = 0, sh = 0; uint64_t seq = 0;
             if (!bridge_->CopyLatest(src, sw, sh, seq) || seq == lastSeq) continue;

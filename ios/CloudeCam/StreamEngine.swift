@@ -14,7 +14,8 @@ final class StreamEngine: ObservableObject {
     @Published var mode = VideoMode(width: 1920, height: 1080) { didSet { if mode != oldValue { modeChanged() } } }
     @Published var fps = 30 { didSet { if fps != oldValue { reconfigure() } } }
     @Published var options: [ModeOption] = []
-    @Published var rotate180 = false { didSet { if rotate180 != oldValue { reconfigure() } } }
+    /// 0 landscape, 1 portrait, 2 landscape flipped, 3 portrait flipped (no need to physically rotate the phone)
+    @Published var orientation = 0 { didSet { camera.setRotation(CGFloat(orientation * 90)) } }
     @Published var mirrored = false { didSet { if mirrored != oldValue { reconfigure() } } }
 
     // encoder
@@ -30,7 +31,7 @@ final class StreamEngine: ObservableObject {
 
     // camera controls
     static let stabModes: [(String, AVCaptureVideoStabilizationMode)] = [
-        ("Off", .off), ("Standard", .standard), ("Cinematic", .cinematic), ("Cinematic Extended", .cinematicExtended),
+        ("Off", .off), ("Low Latency", .lowLatency), ("Standard", .standard), ("Cinematic", .cinematic), ("Cinematic Extended", .cinematicExtended),
         ("Cinematic Ext. Enhanced", .cinematicExtendedEnhanced), ("Preview Optimized", .previewOptimized), ("Auto", .auto)]
     /// Index into stabModes. Off by default: every stabilization mode except Off buffers frames and adds latency.
     @Published var stabilization = 0 { didSet { camera.setStabilization(Self.stabModes[max(0, min(Self.stabModes.count - 1, stabilization))].1) } }
@@ -65,6 +66,10 @@ final class StreamEngine: ObservableObject {
     private var suppress = false
     private var bag = Set<AnyCancellable>()
     private var statePending = false
+    private let countLock = NSLock()
+    private var capCount = 0, encCount = 0
+    private var encW = 0, encH = 0
+    private var capFps = 0, encFps = 0
     private var lastDiag = ""
 
     var addresses: [String] { TransportServer.localIPv4Addresses() }
@@ -73,12 +78,23 @@ final class StreamEngine: ObservableObject {
     init() {
         encoder.onFrame = { [weak self] data, isKey, pts in
             guard let self else { return }
+            self.countLock.lock(); self.encCount += 1; self.countLock.unlock()
             let pkt = makeVideoPacket(annexB: data, isKey: isKey, ptsUs: pts)
             if !self.server.send(pkt, droppable: !isKey) { self.encoder.requestKeyFrame() }
         }
         camera.onFrame = { [weak self] pb, pts in
             guard let self, self.server.isConnected else { return }
+            self.countLock.lock(); self.capCount += 1; self.countLock.unlock()
             let out = self.effects.process(pb, fps: self.fps)
+            let w = CVPixelBufferGetWidth(out), h = CVPixelBufferGetHeight(out)
+            self.countLock.lock()
+            let changed = (w != self.encW || h != self.encH)
+            if changed { self.encW = w; self.encH = h }
+            self.countLock.unlock()
+            if changed {   // real buffer size differs from what the encoder/PC were told (rotation, square-sensor crop...)
+                DispatchQueue.main.async { self.reconfigureEncoder() }
+                return
+            }
             self.encoder.encode(out, pts: pts)
         }
         camera.onHardwareZoom = { [weak self] v in self?.zoom = v }
@@ -119,6 +135,15 @@ final class StreamEngine: ObservableObject {
                 self.statePending = true
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { self.statePending = false; self.sendState() }
             }.store(in: &bag)
+        Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            self.countLock.lock()
+            let c = self.capCount, e = self.encCount
+            self.capCount = 0; self.encCount = 0
+            self.countLock.unlock()
+            self.capFps = c; self.encFps = e
+            self.sendState()
+        }
         camera.requestAccess { [weak self] ok in
             guard let self else { return }
             if ok {
@@ -164,8 +189,9 @@ final class StreamEngine: ObservableObject {
     private func reconfigure() {
         guard started, !suppress else { return }
         camera.setStabilization(Self.stabModes[stabilization].1)
+        camera.setRotation(CGFloat(orientation * 90))
         camera.configure(lens: lens, cinematic: cinematic, mode: mode, fps: fps,
-                         rotate180: rotate180, mirrored: mirrored) { [weak self] r in
+                         mirrored: mirrored) { [weak self] r in
             guard let self else { return }
             self.cinematicActive = r.cinematicActive
             if let range = r.apertureRange {
@@ -185,17 +211,21 @@ final class StreamEngine: ObservableObject {
 
     private func reconfigureEncoder() {
         guard started else { return }
-        let pixels = Double(mode.width * mode.height)
+        countLock.lock(); let sw = encW > 0 ? encW : mode.width, sh = encH > 0 ? encH : mode.height; countLock.unlock()
+        let pixels = Double(sw * sh)
         let bpp = codec == .hevc ? 0.05 : 0.09
         let auto = min(120, max(6, pixels * Double(fps) * bpp / 1_000_000))
         effectiveBitrateMbps = autoBitrate ? auto : bitrateMbps
-        encoder.configure(codec: codec, width: mode.width, height: mode.height, fps: fps,
+        encoder.configure(codec: codec, width: sw, height: sh, fps: fps,
                           bitrate: Int(effectiveBitrateMbps * 1_000_000))
         sendHello()
     }
 
+    private var streamW: Int { countLock.lock(); defer { countLock.unlock() }; return encW > 0 ? encW : mode.width }
+    private var streamH: Int { countLock.lock(); defer { countLock.unlock() }; return encH > 0 ? encH : mode.height }
+
     private func sendHello() {
-        let json = "{\"v\":1,\"name\":\"\(UIDevice.current.name)\",\"width\":\(mode.width),\"height\":\(mode.height),\"fps\":\(fps),\"codec\":\"\(codec.wire)\"}"
+        let json = "{\"v\":1,\"name\":\"\(UIDevice.current.name)\",\"width\":\(streamW),\"height\":\(streamH),\"fps\":\(fps),\"codec\":\"\(codec.wire)\"}"
         server.send(makePacket(type: .hello, payload: Data(json.utf8)), droppable: false)
     }
 
@@ -270,7 +300,7 @@ final class StreamEngine: ObservableObject {
         case "manualWB": manualWB = b
         case "kelvin": if let n { kelvin = n }
         case "aperture": if let n { aperture = n }
-        case "rot180": rotate180 = b
+        case "angle": if let n { orientation = max(0, min(3, Int(n))) }
         case "mirror": mirrored = b
         case "bg": if let s = v as? String, let m = BackgroundMode(rawValue: s) { background = m }
         case "blur": if let n { blurRadius = n }
@@ -294,7 +324,7 @@ final class StreamEngine: ObservableObject {
             "manualExp": manualExposure, "iso": iso, "shutter": shutterDenominator,
             "manualFocus": manualFocus, "focus": focusPosition, "manualWB": manualWB, "kelvin": kelvin,
             "aperture": aperture, "apMin": apertureRange.lowerBound, "apMax": apertureRange.upperBound,
-            "rot180": rotate180, "mirror": mirrored,
+            "angle": orientation, "capFps": capFps, "encFps": encFps, "encW": encW, "encH": encH, "mirror": mirrored,
             "bg": background.rawValue, "blur": blurRadius, "bright": brightness, "sat": saturation,
             "status": status,
         ]

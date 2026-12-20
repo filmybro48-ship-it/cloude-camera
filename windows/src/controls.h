@@ -83,15 +83,15 @@ inline std::vector<Item>& Items() {
         cmb("fps", L"Frame rate", 0, "fpsOptions", nullptr, {}, false);
         cmb("codec", L"Codec", 0, nullptr, nullptr, {"HEVC", "H.264"}, false);
         chk("autoBitrate", L"Auto bitrate", 0);
-        sld("bitrate", L"Bitrate (Mbps)", 6, 120, 0);
-        cmb("stab", L"Stabilization", 0, nullptr, nullptr, {"Off (lowest latency)", "Standard", "Cinematic", "Cinematic Extended", "Cinematic Ext. Enhanced", "Preview Optimized", "Auto"}, true);
+        sld("bitrate", L"Bitrate (Mbps)", 4, 200, 0);
+        cmb("stab", L"Stabilization", 0, nullptr, nullptr, {"Off (lowest latency)", "Low Latency", "Standard", "Cinematic", "Cinematic Extended", "Cinematic Ext. Enhanced", "Preview Optimized", "Auto"}, true);
         sld("zoom", L"Zoom", 0.5, 10, 0, "zMin", "zMax");
         sld("aperture", L"Aperture (f/)", 1.4, 16, 0, "apMin", "apMax");
         chk("torch", L"Torch", 0);
         chk("lowLight", L"Low-light boost", 0);
         chk("hdr", L"Video HDR", 0);
         chk("centerStage", L"Center Stage (front)", 0);
-        chk("rot180", L"Rotate 180", 0);
+        cmb("angle", L"Orientation", 0, nullptr, nullptr, {"Landscape", "Portrait", "Landscape flipped", "Portrait flipped"}, true);
         chk("mirror", L"Mirror", 0);
         // column 1: exposure + look
         sld("ev", L"Exposure comp. (EV)", -4, 4, 1);

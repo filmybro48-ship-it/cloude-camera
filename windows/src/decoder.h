@@ -127,6 +127,11 @@ private:
                 UINT32 cw = 0, ch = 0;
                 MFGetAttributeSize(t.Get(), MF_MT_FRAME_SIZE, &cw, &ch);
                 codedW_ = cw; codedH_ = ch;
+                // Real picture size (HEVC/H.264 coded size is padded, e.g. 1088) - trust the decoder, not the HELLO.
+                MFVideoArea ap{};
+                if (SUCCEEDED(t->GetBlob(MF_MT_MINIMUM_DISPLAY_APERTURE, (UINT8*)&ap, sizeof(ap), nullptr)) && ap.Area.cx > 0 && ap.Area.cy > 0) {
+                    w_ = (uint32_t)ap.Area.cx; h_ = (uint32_t)ap.Area.cy;
+                } else if (cw && ch) { w_ = cw; h_ = ch; }
                 UINT32 stride = 0;
                 if (FAILED(t->GetUINT32(MF_MT_DEFAULT_STRIDE, &stride)) || stride == 0) stride = cw;
                 stride_ = (int32_t)stride < 0 ? (uint32_t)(-(int32_t)stride) : stride;

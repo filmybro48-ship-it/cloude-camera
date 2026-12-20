@@ -246,10 +246,10 @@ public:
         // 4K/120; frames are fitted to whichever mode the app selects.
         struct M { UINT32 w, h, fps; };
         const M modes[] = { {1920, 1080, 30}, {1920, 1080, 60}, {1280, 720, 30}, {1280, 720, 60},
-                            {3840, 2160, 30}, {3840, 2160, 60} };
-        ComPtr<IMFMediaType> mts[6];
-        IMFMediaType* types[6];
-        for (int i = 0; i < 6; ++i) {
+                            {3840, 2160, 30}, {3840, 2160, 60}, {1920, 1080, 120}, {3840, 2160, 120} };
+        ComPtr<IMFMediaType> mts[8];
+        IMFMediaType* types[8];
+        for (int i = 0; i < 8; ++i) {
             MFCreateMediaType(&mts[i]);
             IMFMediaType* mt = mts[i].Get();
             mt->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
@@ -263,7 +263,7 @@ public:
             mt->SetUINT32(MF_MT_SAMPLE_SIZE, modes[i].w * modes[i].h * 3 / 2);
             types[i] = mt;
         }
-        MFCreateStreamDescriptor(0, 6, types, &sd_);
+        MFCreateStreamDescriptor(0, 8, types, &sd_);
         ComPtr<IMFMediaTypeHandler> h;
         sd_->GetMediaTypeHandler(&h);
         h->SetCurrentMediaType(types[0]);

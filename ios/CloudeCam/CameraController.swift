@@ -18,18 +18,21 @@ enum Lens: String, CaseIterable, Identifiable {
     }
     var position: AVCaptureDevice.Position { self == .front ? .front : .back }
 
-    /// Cinematic Video capture (iOS 26): pick whichever camera at this position actually reports Cinematic-capable formats.
+    /// The iPhone 17-series front camera is a square-sensor "Center Stage" camera exposed as the front *Ultra Wide*.
+    /// Older iPhones use TrueDepth / Wide. For Cinematic, pick whichever candidate actually offers Cinematic formats.
     func device(cinematic: Bool) -> AVCaptureDevice? {
+        let types: [AVCaptureDevice.DeviceType]
+        switch self {
+        case .front: types = [.builtInUltraWideCamera, .builtInTrueDepthCamera, .builtInWideAngleCamera]
+        case .backWide where cinematic: types = [.builtInDualWideCamera, .builtInTripleCamera, .builtInDualCamera, .builtInWideAngleCamera]
+        default: return AVCaptureDevice.default(deviceType, for: .video, position: position)
+        }
+        let found = AVCaptureDevice.DiscoverySession(deviceTypes: types, mediaType: .video, position: position).devices
+        let ordered = types.compactMap { t in found.first { $0.deviceType == t } }
         if cinematic {
-            guard self == .front || self == .backWide else { return nil }
-            let types: [AVCaptureDevice.DeviceType] = self == .front
-                ? [.builtInTrueDepthCamera, .builtInWideAngleCamera]
-                : [.builtInDualWideCamera, .builtInTripleCamera, .builtInDualCamera, .builtInWideAngleCamera]
-            let found = AVCaptureDevice.DiscoverySession(deviceTypes: types, mediaType: .video, position: position).devices
-            let ordered = types.compactMap { t in found.first { $0.deviceType == t } }
             return ordered.first(where: { d in d.formats.contains { $0.isCinematicVideoCaptureSupported } }) ?? ordered.first
         }
-        return AVCaptureDevice.default(deviceType, for: .video, position: position)
+        return ordered.first
     }
     var device: AVCaptureDevice? { device(cinematic: false) }
 }
@@ -66,6 +69,7 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     /// Device zoom factor that corresponds to "1x" in the UI (the main camera sits at the first switch-over on virtual devices).
     private var baseZoom: CGFloat = 1
     private(set) var activeStabName = "-"
+    private var rotation: CGFloat = 0
 
     func requestAccess(_ done: @escaping (Bool) -> Void) {
         AVCaptureDevice.requestAccess(for: .video) { ok in DispatchQueue.main.async { done(ok) } }
@@ -80,7 +84,7 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     }
 
     func configure(lens: Lens, cinematic: Bool, mode: VideoMode, fps: Int,
-                   rotate180: Bool, mirrored: Bool, completion: @escaping (Result) -> Void) {
+                   mirrored: Bool, completion: @escaping (Result) -> Void) {
         sessionQueue.async {
             func finish(_ r: Result) { DispatchQueue.main.async { completion(r) } }
             guard let dev = lens.device(cinematic: cinematic),
@@ -122,6 +126,7 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
                     dev.activeVideoMinFrameDuration = d
                     dev.activeVideoMaxFrameDuration = d
                     if dev.activeFormat.supportedColorSpaces.contains(.sRGB) { dev.activeColorSpace = .sRGB }
+                    if Self.supports16x9(dev.activeFormat) { dev.setDynamicAspectRatio(.ratio16x9, completionHandler: nil) }
                     dev.unlockForConfiguration()
                     ok = true
                 } catch {}
@@ -143,7 +148,7 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
             }
 
             if let conn = self.output.connection(with: .video) {
-                let angle: CGFloat = rotate180 ? 180 : 0
+                let angle = self.rotation
                 if conn.isVideoRotationAngleSupported(angle) { conn.videoRotationAngle = angle }
                 if conn.isVideoMirroringSupported {
                     conn.automaticallyAdjustsVideoMirroring = false
@@ -200,10 +205,19 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         return cinematic && (t == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange || t == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange)
     }
 
+    /// Square-sensor formats (iPhone 17 front) output the aspect ratio set with setDynamicAspectRatio; we always ask for 16:9.
+    static func supports16x9(_ f: AVCaptureDevice.Format) -> Bool { f.supportedDynamicAspectRatios.contains(.ratio16x9) }
+
+    static func effectiveSize(_ f: AVCaptureDevice.Format) -> (Int, Int) {
+        let d = CMVideoFormatDescriptionGetDimensions(f.formatDescription)
+        if supports16x9(f) { return (Int(d.width), (Int(d.width) * 9 / 16) & ~1) }
+        return (Int(d.width), Int(d.height))
+    }
+
     static func bestFormat(_ dev: AVCaptureDevice, mode: VideoMode, fps: Int, cinematic: Bool) -> AVCaptureDevice.Format? {
         let candidates = dev.formats.filter { f in
-            let d = CMVideoFormatDescriptionGetDimensions(f.formatDescription)
-            return Int(d.width) == mode.width && Int(d.height) == mode.height && usable(f, cinematic: cinematic)
+            let d = effectiveSize(f)
+            return d.0 == mode.width && d.1 == mode.height && usable(f, cinematic: cinematic)
                 && f.videoSupportedFrameRateRanges.contains { $0.maxFrameRate >= Double(fps) }
                 && (!cinematic || f.isCinematicVideoCaptureSupported)
         }
@@ -217,9 +231,9 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         var best: [VideoMode: Double] = [:]
         for f in dev.formats where usable(f, cinematic: cinematic) {
             if cinematic && !f.isCinematicVideoCaptureSupported { continue }
-            let d = CMVideoFormatDescriptionGetDimensions(f.formatDescription)
-            guard d.height >= 720, abs(Double(d.width) / Double(d.height) - 16.0 / 9.0) < 0.02 else { continue }
-            let m = VideoMode(width: Int(d.width), height: Int(d.height))
+            let d = effectiveSize(f)
+            guard d.1 >= 720, abs(Double(d.0) / Double(d.1) - 16.0 / 9.0) < 0.02 else { continue }
+            let m = VideoMode(width: d.0, height: d.1)
             let maxFps = f.videoSupportedFrameRateRanges.map(\.maxFrameRate).max() ?? 0
             best[m] = max(best[m] ?? 0, maxFps)
         }
@@ -247,11 +261,20 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         switch conn.activeVideoStabilizationMode {
         case .off: activeStabName = "Off"
         case .standard: activeStabName = "Standard"
+        case .lowLatency: activeStabName = "Low Latency"
         case .cinematic: activeStabName = "Cinematic"
         case .cinematicExtended: activeStabName = "Cinematic Extended"
         case .cinematicExtendedEnhanced: activeStabName = "Cinematic Extended Enhanced"
         case .previewOptimized: activeStabName = "Preview Optimized"
         default: activeStabName = "Auto"
+        }
+    }
+
+    /// Portrait/landscape without turning the phone: rotates the output buffers (0, 90, 180, 270).
+    func setRotation(_ angle: CGFloat) {
+        sessionQueue.async {
+            self.rotation = angle
+            if let conn = self.output.connection(with: .video), conn.isVideoRotationAngleSupported(angle) { conn.videoRotationAngle = angle }
         }
     }
 

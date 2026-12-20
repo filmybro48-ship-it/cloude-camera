@@ -103,7 +103,7 @@ struct ContentView: View {
                 slider("Exposure \(String(format: "%+.1f", e.exposureBias)) EV", $e.exposureBias, -3...3)
                 HStack {
                     Toggle("Torch", isOn: $e.torch)
-                    Toggle("Rotate 180", isOn: $e.rotate180)
+                    Picker("View", selection: $e.orientation) { Text("Landscape").tag(0); Text("Portrait").tag(1); Text("Land. flip").tag(2); Text("Port. flip").tag(3) }.pickerStyle(.menu)
                     Toggle("Mirror", isOn: $e.mirrored)
                 }.font(.footnote)
 
