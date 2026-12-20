@@ -46,7 +46,19 @@ final class StreamEngine: ObservableObject {
     @Published var torchPct = 0.0 { didSet { camera.setTorchLevel(Float(torchPct / 100)) } }
     @Published var lockExposure = false { didSet { applyExposure() } }
     @Published var lockFocus = false { didSet { applyFocus() } }
-    @Published var dimScreen = false { didSet { setDim(dimScreen) } }
+    @Published var dimScreen = false { didSet { setDim(dimScreen); if !dimScreen { lastActivity = CACurrentMediaTime() } } }
+    /// Screen goes fully black (AMOLED pixels off) after one minute without a touch while streaming.
+    @Published var autoDim = true
+    private var lastActivity = CACurrentMediaTime()
+    private var autoDimTimer: Timer?
+    func touch() { lastActivity = CACurrentMediaTime() }
+    private func startAutoDim() {
+        autoDimTimer?.invalidate()
+        autoDimTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+            guard let self, self.autoDim, self.connected, !self.dimScreen else { return }
+            if CACurrentMediaTime() - self.lastActivity >= 60 { self.dimScreen = true }
+        }
+    }
     @Published var exposureBias = 0.0 { didSet { camera.setExposureBias(Float(exposureBias)) } }
     @Published var manualExposure = false { didSet { applyExposure() } }
     @Published var iso = 200.0 { didSet { applyExposure() } }
@@ -87,6 +99,7 @@ final class StreamEngine: ObservableObject {
     var fpsOptions: [Int] { options.first(where: { $0.mode == mode })?.fps ?? [30] }
 
     init() {
+        defer { startAutoDim() }
         encoder.onFrame = { [weak self] data, isKey, pts in
             guard let self else { return }
             self.countLock.lock(); self.encCount += 1; self.countLock.unlock()
@@ -120,7 +133,7 @@ final class StreamEngine: ObservableObject {
             self.aperture = min(max(v, self.apertureRange.lowerBound), self.apertureRange.upperBound)
         }
         server.onConnect = { [weak self] in
-            DispatchQueue.main.async { self?.connected = true; self?.status = "PC connected" }
+            DispatchQueue.main.async { self?.connected = true; self?.lastActivity = CACurrentMediaTime(); self?.status = "PC connected" }
             self?.sendHello()
             DispatchQueue.main.async { self?.sendState() }
             self?.encoder.requestKeyFrame()
@@ -340,6 +353,7 @@ final class StreamEngine: ObservableObject {
         case "lockExposure": lockExposure = b
         case "lockFocus": lockFocus = b
         case "dim": dimScreen = b
+        case "autoDim": autoDim = b; lastActivity = CACurrentMediaTime()
         case "contrast": if let n { contrast = n }
         case "sharp": if let n { sharpness = n }
         case "crop": if let n { crop = max(0, min(4, Int(n))) }
@@ -372,7 +386,7 @@ final class StreamEngine: ObservableObject {
             "fps": fps, "fpsOptions": fpsOptions,
             "codec": codec.rawValue, "autoBitrate": autoBitrate, "bitrate": bitrateMbps, "effBitrate": effectiveBitrateMbps,
             "stab": stabilization, "stabActive": camera.activeStabName, "zMin": zoomRange.lowerBound, "zMax": zoomRange.upperBound, "lowLight": lowLightBoost, "hdr": videoHDR, "centerStage": centerStage,
-            "zoom": zoom, "torchPct": torchPct, "lockExposure": lockExposure, "lockFocus": lockFocus, "dim": dimScreen, "contrast": contrast, "sharp": sharpness, "crop": crop, "dropped": droppedFps, "ev": exposureBias,
+            "zoom": zoom, "torchPct": torchPct, "lockExposure": lockExposure, "lockFocus": lockFocus, "dim": dimScreen, "autoDim": autoDim, "contrast": contrast, "sharp": sharpness, "crop": crop, "dropped": droppedFps, "ev": exposureBias,
             "manualExp": manualExposure, "iso": iso, "shutter": shutterDenominator,
             "manualFocus": manualFocus, "focus": focusPosition, "manualWB": manualWB, "kelvin": kelvin,
             "aperture": aperture, "apMin": apertureRange.lowerBound, "apMax": apertureRange.upperBound,

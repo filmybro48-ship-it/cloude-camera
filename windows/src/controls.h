@@ -111,7 +111,8 @@ inline std::vector<Item>& Items() {
         sld("sharp", L"Sharpness", 0, 2, 1);
         chk("lockExposure", L"Lock exposure (AE)", 1);
         chk("lockFocus", L"Lock focus (AF)", 1);
-        chk("dim", L"Dim phone screen (save heat/battery)", 1);
+        chk("dim", L"Black out phone screen now", 1);
+        chk("autoDim", L"Auto black screen after 1 min", 1);
         return t;
     }();
     return v;

@@ -39,7 +39,8 @@ final class VideoEncoder {
         set(kVTCompressionPropertyKey_ProfileLevel,
             codec == .hevc ? kVTProfileLevel_HEVC_Main_AutoLevel : kVTProfileLevel_H264_High_AutoLevel)
         set(kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse)
-        set(kVTCompressionPropertyKey_MaxFrameDelayCount, NSNumber(value: 0))
+        // A delay of 0 serialises the hardware encoder: fine up to 4K60, but it caps 4K120 at ~80 fps. Allow a few frames in flight above that.
+        set(kVTCompressionPropertyKey_MaxFrameDelayCount, NSNumber(value: pixelRate > 3840.0 * 2160.0 * 60.0 * 1.01 ? 4 : 0))
         set(kVTCompressionPropertyKey_AverageBitRate, NSNumber(value: bitrate))
         set(kVTCompressionPropertyKey_ExpectedFrameRate, NSNumber(value: fps))
         set(kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, NSNumber(value: 2))

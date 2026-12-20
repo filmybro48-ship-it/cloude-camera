@@ -43,10 +43,12 @@ struct ContentView: View {
             .padding(10)
             .background(Color.black.opacity(0.65))
         }
+        .simultaneousGesture(DragGesture(minimumDistance: 0).onChanged { _ in e.touch() })
+        .statusBarHidden(e.dimScreen)
+        .persistentSystemOverlays(e.dimScreen ? .hidden : .automatic)
         .overlay {
             if e.dimScreen {
                 Color.black.ignoresSafeArea().onTapGesture { e.dimScreen = false }
-                    .overlay(Text("Streaming - tap to wake").foregroundStyle(.gray))
             }
         }
         .fileImporter(isPresented: $showLUTPicker, allowedContentTypes: [.data, .plainText]) { result in
@@ -125,6 +127,7 @@ struct ContentView: View {
                     Toggle("Lock AF", isOn: $e.lockFocus)
                     Toggle("Dim screen", isOn: $e.dimScreen)
                 }.font(.footnote)
+                Toggle("Auto black screen after 1 min", isOn: $e.autoDim).font(.footnote)
                 if !e.camera.unsupportedNote.isEmpty { Text(e.camera.unsupportedNote).font(.caption2).foregroundStyle(.orange) }
 
                 Divider()

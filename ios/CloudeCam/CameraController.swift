@@ -70,6 +70,8 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     private var baseZoom: CGFloat = 1
     private(set) var activeStabName = "-"
     private var rotation: CGFloat = 0
+    private var autoRot: CGFloat = 0
+    private var lastBufW = 0, lastBufH = 0
     private var lowLightWanted = true, hdrWanted = false, centerStageWanted = false
     private var torchLevel: Float = 0
     /// Human-readable note about requested features the current camera/format can't do.
@@ -132,7 +134,6 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
                     dev.activeVideoMinFrameDuration = d
                     dev.activeVideoMaxFrameDuration = d
                     if dev.activeFormat.supportedColorSpaces.contains(.sRGB) { dev.activeColorSpace = .sRGB }
-                    if Self.supports16x9(dev.activeFormat) { dev.setDynamicAspectRatio(.ratio16x9, completionHandler: nil) }
                     dev.unlockForConfiguration()
                     ok = true
                 } catch {}
@@ -154,7 +155,7 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
             }
 
             if let conn = self.output.connection(with: .video) {
-                let angle = self.rotation
+                let angle = (self.rotation + self.autoRot).truncatingRemainder(dividingBy: 360)
                 if conn.isVideoRotationAngleSupported(angle) { conn.videoRotationAngle = angle }
                 if conn.isVideoMirroringSupported {
                     conn.automaticallyAdjustsVideoMirroring = false
@@ -282,13 +283,14 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     /// Rotates the output picture (0, 90, 180, 270) - what you'd get turning the phone.
     func setRotation(_ angle: CGFloat) {
         sessionQueue.async {
-            self.rotation = angle
+            self.rotation = angle; self.autoRot = 0
             if let d = self.device { self.applyOrientation(d) }
         }
     }
 
     private func applyOrientation(_ dev: AVCaptureDevice) {
-        if let conn = output.connection(with: .video), conn.isVideoRotationAngleSupported(rotation) { conn.videoRotationAngle = rotation }
+        let a = (rotation + autoRot).truncatingRemainder(dividingBy: 360)
+        if let conn = output.connection(with: .video), conn.isVideoRotationAngleSupported(a) { conn.videoRotationAngle = a }
     }
 
     static let cropNames = ["16:9", "9:16", "1:1", "4:3", "3:4"]
@@ -297,23 +299,43 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     /// Center Stage front camera (square sensor): crop the sensor to a different aspect ratio. No rotation involved.
     func setCrop(_ index: Int) {
         sessionQueue.async {
-            self.cropIndex = index
+            self.cropIndex = index; self.autoRot = 0
             if let d = self.device { self.applyCrop(d) }
         }
     }
 
     /// Returns false when the active format has no dynamic aspect ratio (only square-sensor front formats do).
+    /// Apple's sample keeps the device locked until setDynamicAspectRatio completes, so the lock is released in the completion handler.
     @discardableResult
     private func applyCrop(_ dev: AVCaptureDevice) -> Bool {
         let all: [AVCaptureDevice.AspectRatio] = [.ratio16x9, .ratio9x16, .ratio1x1, .ratio4x3, .ratio3x4]
         let want = all[max(0, min(all.count - 1, cropIndex))]
         let f = dev.activeFormat
         guard f.supportedDynamicAspectRatios.contains(want) else { return false }
-        if (try? dev.lockForConfiguration()) != nil {
-            dev.setDynamicAspectRatio(want, completionHandler: nil)
-            dev.unlockForConfiguration()
+        if dev.dynamicAspectRatio == want { fixCropRotation(); return true }
+        guard (try? dev.lockForConfiguration()) != nil else { return false }
+        let gate = NSLock(); var released = false
+        func release() { gate.lock(); defer { gate.unlock() }; if !released { released = true; dev.unlockForConfiguration() } }
+        dev.setDynamicAspectRatio(want) { [weak self] _, _ in
+            release()
+            self?.sessionQueue.asyncAfter(deadline: .now() + 0.5) { self?.fixCropRotation() }
         }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 2) { release() }   // safety net
         return true
+    }
+
+    /// The sensor is mounted portrait: depending on how the buffer comes out, a 16:9 crop can arrive as a tall picture.
+    /// If the delivered picture's orientation is opposite to the crop that was asked for, turn it 90 degrees (only while the user's own Rotate is 0).
+    private func fixCropRotation() {
+        guard let dev = device, dev.activeFormat.supportedDynamicAspectRatios.count > 0, rotation == 0 else { autoRot = 0; return }
+        let portraitWanted = (cropIndex == 1 || cropIndex == 4)
+        let squareWanted = (cropIndex == 2)
+        guard !squareWanted, lastBufW > 0, lastBufH > 0 else { return }
+        let portraitNow = lastBufH > lastBufW
+        if portraitNow != portraitWanted {
+            autoRot = autoRot == 0 ? 90 : 0
+            applyOrientation(dev)
+        }
     }
 
     /// Re-applies Low-light boost / Video HDR / Center Stage / torch after every (re)configuration and records what's unsupported.
@@ -502,6 +524,7 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         guard let pb = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        lastBufW = CVPixelBufferGetWidth(pb); lastBufH = CVPixelBufferGetHeight(pb)
         onFrame?(pb, CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
     }
 }
