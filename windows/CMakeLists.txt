@@ -11,7 +11,7 @@ add_library(cloudecam_vcam SHARED vcam/vcam_source.cpp vcam/vcam.def)
 target_include_directories(cloudecam_vcam PRIVATE src)
 target_link_libraries(cloudecam_vcam PRIVATE mfplat mfuuid ws2_32 advapi32 ole32 uuid winmm)
 
-add_executable(CloudeCam WIN32 src/main.cpp)
+add_executable(CloudeCam WIN32 src/main.cpp src/app.manifest)
 target_include_directories(CloudeCam PRIVATE src)
 target_link_libraries(CloudeCam PRIVATE comctl32 mf mfplat mfuuid mfsensorgroup wmcodecdspuuid d3d11 dxgi
                       ws2_32 ole32 shell32 user32 gdi32 advapi32 uuid dnsapi iphlpapi)

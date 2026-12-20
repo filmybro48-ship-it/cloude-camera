@@ -26,6 +26,8 @@ public:
     bool Init(const std::string& codec, uint32_t w, uint32_t h, uint32_t fps) {
         Reset();
         w_ = w; h_ = h;
+        // At >300 Mpx/s (4K60 and up) a synchronous GPU read-back per frame caps the frame rate; overlap it with the next decode.
+        pipelined_ = (uint64_t)w * h * fps > 300000000ull;
         const bool hevc = (codec == "hevc");
         if (!CreateMft(hevc ? MFVideoFormat_HEVC_ES : MFVideoFormat_H264)) return false;
 
@@ -60,7 +62,7 @@ public:
     }
 
     void Reset() {
-        mft_.Reset(); staging_.Reset(); mgr_.Reset(); ctx_.Reset(); dev_.Reset();
+        mft_.Reset(); staging_.Reset(); staging2_.Reset(); havePrev_ = false; mgr_.Reset(); ctx_.Reset(); dev_.Reset();
         useD3D_ = false;
     }
     bool Ready() const { return mft_ != nullptr; }
@@ -189,9 +191,26 @@ private:
                     sd.ArraySize = 1;
                     sd.MipLevels = 1;
                     sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-                    staging_.Reset();
+                    staging_.Reset(); staging2_.Reset(); havePrev_ = false;
                     if (FAILED(dev_->CreateTexture2D(&sd, nullptr, &staging_))) return;
+                    if (FAILED(dev_->CreateTexture2D(&sd, nullptr, &staging2_))) staging2_.Reset();
                     stagingW_ = d.Width; stagingH_ = d.Height;
+                }
+                if (pipelined_ && staging2_) {
+                    // Copy this frame into one staging texture, then read back the PREVIOUS one (already finished on the GPU).
+                    ID3D11Texture2D* cur = flip_ ? staging2_.Get() : staging_.Get();
+                    ID3D11Texture2D* prev = flip_ ? staging_.Get() : staging2_.Get();
+                    ctx_->CopySubresourceRegion(cur, 0, 0, 0, 0, tex.Get(), sub, nullptr);
+                    ctx_->Flush();
+                    if (havePrev_) {
+                        D3D11_MAPPED_SUBRESOURCE m{};
+                        if (SUCCEEDED(ctx_->Map(prev, 0, D3D11_MAP_READ, 0, &m))) {
+                            cb((const uint8_t*)m.pData, m.RowPitch, d.Height, w_, h_, prevT_ / 10);
+                            ctx_->Unmap(prev, 0);
+                        }
+                    }
+                    prevT_ = t; havePrev_ = true; flip_ = !flip_;
+                    return;
                 }
                 ctx_->CopySubresourceRegion(staging_.Get(), 0, 0, 0, 0, tex.Get(), sub, nullptr);
                 D3D11_MAPPED_SUBRESOURCE m{};
@@ -216,7 +235,9 @@ private:
     ComPtr<ID3D11Device> dev_;
     ComPtr<ID3D11DeviceContext> ctx_;
     ComPtr<IMFDXGIDeviceManager> mgr_;
-    ComPtr<ID3D11Texture2D> staging_;
+    ComPtr<ID3D11Texture2D> staging_, staging2_;
+    bool pipelined_ = false, flip_ = false, havePrev_ = false;
+    LONGLONG prevT_ = 0;
     UINT stagingW_ = 0, stagingH_ = 0;
     bool useD3D_ = false;
     uint32_t w_ = 0, h_ = 0, codedW_ = 0, codedH_ = 0, stride_ = 0;

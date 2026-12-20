@@ -14,6 +14,8 @@ final class StreamEngine: ObservableObject {
     @Published var mode = VideoMode(width: 1920, height: 1080) { didSet { if mode != oldValue { modeChanged() } } }
     @Published var fps = 30 { didSet { if fps != oldValue { reconfigure() } } }
     @Published var options: [ModeOption] = []
+    /// Center Stage front camera crop: 0 16:9, 1 9:16, 2 1:1, 3 4:3, 4 3:4 (sensor crop, not rotation)
+    @Published var crop = 0 { didSet { camera.setCrop(crop) } }
     /// 0 landscape, 1 portrait, 2 landscape flipped, 3 portrait flipped (no need to physically rotate the phone)
     @Published var orientation = 0 { didSet { camera.setRotation(CGFloat(orientation * 90)) } }
     @Published var mirrored = false { didSet { if mirrored != oldValue { reconfigure() } } }
@@ -72,9 +74,11 @@ final class StreamEngine: ObservableObject {
     private var suppress = false
     private var bag = Set<AnyCancellable>()
     private var statePending = false
+    private(set) var thermalState = ProcessInfo.processInfo.thermalState
     private var lastKeyRequest = 0.0
     private let countLock = NSLock()
-    private var capCount = 0, encCount = 0
+    private var capCount = 0, encCount = 0, dropCount = 0
+    private var droppedFps = 0
     private var encW = 0, encH = 0
     private var capFps = 0, encFps = 0
     private var lastDiag = ""
@@ -88,6 +92,7 @@ final class StreamEngine: ObservableObject {
             self.countLock.lock(); self.encCount += 1; self.countLock.unlock()
             let pkt = makeVideoPacket(annexB: data, isKey: isKey, ptsUs: pts)
             if !self.server.send(pkt, droppable: !isKey) {
+                self.countLock.lock(); self.dropCount += 1; self.countLock.unlock()
                 // A dropped P-frame breaks the chain: ask for a key frame, but at most once a second
                 // (asking for one on every drop floods the link with big frames and cuts the frame rate).
                 let now = CACurrentMediaTime()
@@ -151,11 +156,16 @@ final class StreamEngine: ObservableObject {
         Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             guard let self else { return }
             self.countLock.lock()
-            let c = self.capCount, e = self.encCount
-            self.capCount = 0; self.encCount = 0
+            let c = self.capCount, e = self.encCount, dr = self.dropCount
+            self.capCount = 0; self.encCount = 0; self.dropCount = 0
+            self.droppedFps = dr
             self.countLock.unlock()
             self.capFps = c; self.encFps = e
             self.sendState()
+        }
+        NotificationCenter.default.addObserver(forName: ProcessInfo.thermalStateDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.thermalState = ProcessInfo.processInfo.thermalState
+            self?.objectWillChange.send()
         }
         UIApplication.shared.isIdleTimerDisabled = true   // keep the phone awake while streaming
         camera.requestAccess { [weak self] ok in
@@ -204,6 +214,7 @@ final class StreamEngine: ObservableObject {
         guard started, !suppress else { return }
         camera.setStabilization(Self.stabModes[stabilization].1)
         camera.setRotation(CGFloat(orientation * 90))
+        camera.setCrop(crop)
         camera.configure(lens: lens, cinematic: cinematic, mode: mode, fps: fps, hdr: videoHDR,
                          mirrored: mirrored) { [weak self] r in
             guard let self else { return }
@@ -271,7 +282,7 @@ final class StreamEngine: ObservableObject {
         lockExposure = false; lockFocus = false; torchPct = 0
         background = .none; brightness = 0; saturation = 1; contrast = 1; sharpness = 0; lutIntensity = 1
         stabilization = 0; lowLightBoost = true; videoHDR = false; centerStage = false
-        orientation = 0; mirrored = false; dimScreen = false
+        orientation = 0; crop = 0; mirrored = false; dimScreen = false
     }
     private func applyWB() {
         if manualWB { camera.setManualWhiteBalance(kelvin: Float(kelvin)) } else { camera.setAutoWhiteBalance() }
@@ -331,7 +342,7 @@ final class StreamEngine: ObservableObject {
         case "dim": dimScreen = b
         case "contrast": if let n { contrast = n }
         case "sharp": if let n { sharpness = n }
-        case "aspect": if let n { orientation = (n != 0) ? (orientation >= 2 ? 3 : 1) : (orientation >= 2 ? 2 : 0) }
+        case "crop": if let n { crop = max(0, min(4, Int(n))) }
         case "ev": if let n { exposureBias = n }
         case "manualExp": manualExposure = b
         case "iso": if let n { iso = n }
@@ -361,13 +372,13 @@ final class StreamEngine: ObservableObject {
             "fps": fps, "fpsOptions": fpsOptions,
             "codec": codec.rawValue, "autoBitrate": autoBitrate, "bitrate": bitrateMbps, "effBitrate": effectiveBitrateMbps,
             "stab": stabilization, "stabActive": camera.activeStabName, "zMin": zoomRange.lowerBound, "zMax": zoomRange.upperBound, "lowLight": lowLightBoost, "hdr": videoHDR, "centerStage": centerStage,
-            "zoom": zoom, "torchPct": torchPct, "lockExposure": lockExposure, "lockFocus": lockFocus, "dim": dimScreen, "contrast": contrast, "sharp": sharpness, "aspect": (orientation % 2), "ev": exposureBias,
+            "zoom": zoom, "torchPct": torchPct, "lockExposure": lockExposure, "lockFocus": lockFocus, "dim": dimScreen, "contrast": contrast, "sharp": sharpness, "crop": crop, "dropped": droppedFps, "ev": exposureBias,
             "manualExp": manualExposure, "iso": iso, "shutter": shutterDenominator,
             "manualFocus": manualFocus, "focus": focusPosition, "manualWB": manualWB, "kelvin": kelvin,
             "aperture": aperture, "apMin": apertureRange.lowerBound, "apMax": apertureRange.upperBound,
             "angle": orientation, "capFps": capFps, "encFps": encFps, "encW": encW, "encH": encH, "mirror": mirrored,
             "bg": background.rawValue, "blur": blurRadius, "bright": brightness, "sat": saturation,
-            "status": status, "note": camera.unsupportedNote, "hdrActive": camera.hdrActive, "lowLightActive": camera.lowLightActive,
+            "status": status + (thermalState.rawValue >= 2 ? "  [PHONE HOT - lower fps/resolution or turn on Dim screen]" : ""), "note": camera.unsupportedNote, "hdrActive": camera.hdrActive, "lowLightActive": camera.lowLightActive,
         ]
         guard let data = try? JSONSerialization.data(withJSONObject: d) else { return }
         server.send(makePacket(type: .state, payload: data), droppable: false)

@@ -50,7 +50,7 @@ final class EffectsProcessor {
             context = CIContext()
         }
         segRequest = VNGeneratePersonSegmentationRequest()
-        segRequest.qualityLevel = .balanced
+        segRequest.qualityLevel = .fast
         segRequest.outputPixelFormat = kCVPixelFormatType_OneComponent8
     }
 
@@ -74,7 +74,7 @@ final class EffectsProcessor {
 
         if s.background != .none {
             frameIndex += 1
-            let stride = fps > 30 ? 2 : 1
+            let stride = fps > 60 ? 4 : (fps > 30 ? 3 : 2)   // segmentation is the heaviest effect: run it less often at high fps
             if lastMask == nil || frameIndex % stride == 0 {
                 lastMask = personMask(for: input, extent: extent)
             }

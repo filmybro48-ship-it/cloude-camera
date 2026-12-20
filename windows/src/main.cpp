@@ -18,6 +18,7 @@
 #include <deque>
 #include <fstream>
 #include <ctime>
+#include <chrono>
 #include "common.h"
 #include "usbmux.h"
 #include "decoder.h"
@@ -43,7 +44,14 @@ constexpr int ID_CONNECT = 101;
 constexpr UINT WM_STATUS = WM_APP + 1;
 constexpr UINT WM_STATE = WM_APP + 2;
 constexpr UINT WM_LINK = WM_APP + 3;
-constexpr int PV_X = 10, PV_Y = 34, PV_W = 640, PV_H = 360;
+RECT g_pv{};                       // preview rectangle (client coords), recomputed on resize
+double g_sc = 1.0;                 // DPI scale
+HWND g_panel, g_title, g_ipLabel, g_ipBtn;
+HFONT g_font, g_fontBold, g_fontTitle, g_fontMono;
+HBRUSH g_bgBrush, g_whiteBrush;
+int g_panelContentH = 0, g_panelScroll = 0;
+constexpr COLORREF kBg = RGB(243, 243, 243), kAccent = RGB(0, 103, 192), kText = RGB(32, 32, 32);
+inline int S(int v) { return (int)(v * g_sc + 0.5); }
 HWND g_phoneStatus;
 std::string g_stateJson;
 SOCKET g_sock = INVALID_SOCKET;
@@ -51,7 +59,7 @@ std::mutex g_sendMutex;
 int g_angle = 0;
 bool g_mirror = false;
 HWND g_stats;
-std::atomic<uint64_t> g_rxPackets{0}, g_rxBytes{0}, g_decoded{0};
+std::atomic<uint64_t> g_rxPackets{0}, g_rxBytes{0}, g_decoded{0}, g_decodeN{0}, g_decodeUs{0};
 
 void SetStatus(const std::wstring& s) {
     {
@@ -186,11 +194,14 @@ void RunSession(SOCKET s, const std::wstring& via) {
         } else if (h.type == PT_VIDEO && payload.size() > 8 && dec.Ready()) {
             g_rxPackets++; g_rxBytes += payload.size();
             uint64_t pts; memcpy(&pts, payload.data(), 8);
+            auto t0 = std::chrono::steady_clock::now();
             bool ok = dec.Decode(payload.data() + 8, payload.size() - 8, (int64_t)pts,
                 [](const uint8_t* b, uint32_t st, uint32_t ph, uint32_t w, uint32_t hh, int64_t t) {
                     g_decoded++;
                     g_bridge.Push(b, st, ph, w, hh, t);
                 });
+            g_decodeUs += (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
+            g_decodeN++;
             if (!ok && ++fails > 30) { SendControl(s, "{\"cmd\":\"keyframe\"}"); fails = 0; }
         }
     }
@@ -305,24 +316,139 @@ bool StartVirtualCamera() {
     return SUCCEEDED(g_vcam->Start(nullptr));
 }
 
+void UpdatePanelScroll() {
+    RECT rc; GetClientRect(g_panel, &rc);
+    SCROLLINFO si{ sizeof(si), SIF_RANGE | SIF_PAGE | SIF_POS, 0, std::max(0, g_panelContentH - 1), (UINT)rc.bottom, g_panelScroll };
+    SetScrollInfo(g_panel, SB_VERT, &si, TRUE);
+}
+
+void ScrollPanelTo(int pos) {
+    RECT rc; GetClientRect(g_panel, &rc);
+    int maxPos = std::max(0, g_panelContentH - (int)rc.bottom);
+    pos = std::max(0, std::min(pos, maxPos));
+    int dy = g_panelScroll - pos;
+    if (dy) {
+        g_panelScroll = pos;
+        ScrollWindowEx(g_panel, 0, dy, nullptr, nullptr, nullptr, nullptr, SW_SCROLLCHILDREN | SW_INVALIDATE | SW_ERASE);
+    }
+    UpdatePanelScroll();
+}
+
+LRESULT CALLBACK PanelProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    switch (m) {
+    case WM_COMMAND: case WM_HSCROLL:
+        return SendMessageW(g_hwnd, m, w, l);   // controls report to the main window
+    case WM_ERASEBKGND: { RECT r; GetClientRect(h, &r); FillRect((HDC)w, &r, g_whiteBrush); return 1; }
+    case WM_CTLCOLORSTATIC: case WM_CTLCOLORBTN: {
+        HDC dc = (HDC)w;
+        bool head = false;
+        for (HWND hd : ctl::g_headings) if (hd == (HWND)l) head = true;
+        SetBkColor(dc, RGB(255, 255, 255));
+        SetTextColor(dc, head ? kAccent : kText);
+        return (LRESULT)g_whiteBrush;
+    }
+    case WM_VSCROLL: {
+        SCROLLINFO si{ sizeof(si), SIF_ALL }; GetScrollInfo(h, SB_VERT, &si);
+        int pos = si.nPos;
+        switch (LOWORD(w)) {
+        case SB_LINEUP: pos -= S(30); break;
+        case SB_LINEDOWN: pos += S(30); break;
+        case SB_PAGEUP: pos -= (int)si.nPage; break;
+        case SB_PAGEDOWN: pos += (int)si.nPage; break;
+        case SB_THUMBTRACK: pos = si.nTrackPos; break;
+        }
+        ScrollPanelTo(pos);
+        return 0;
+    }
+    case WM_MOUSEWHEEL:
+        ScrollPanelTo(g_panelScroll - GET_WHEEL_DELTA_WPARAM(w) / 120 * S(60));
+        return 0;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+
+void Layout(HWND hwnd) {
+    RECT rc; GetClientRect(hwnd, &rc);
+    const int cw = rc.right, ch = rc.bottom;
+    const int mg = S(18), panelW = S(410);
+    const int leftW = std::max(S(320), cw - panelW - 2 * mg);
+    MoveWindow(g_panel, cw - panelW, 0, panelW, ch, TRUE);
+    UpdatePanelScroll();
+    MoveWindow(g_title, mg, S(12), leftW, S(32), TRUE);
+    MoveWindow(g_status, mg, S(46), leftW, S(24), TRUE);
+    const int top = S(78);
+    const int below = S(26) + S(62) + S(34) + S(90) + S(24);     // stats + phone line + IP row + minimum log + gaps
+    const int pvH = std::max(S(150), std::min(leftW * 9 / 16, ch - top - below));
+    g_pv = { mg, top, mg + leftW, top + pvH };
+    int y = top + pvH + S(10);
+    MoveWindow(g_stats, mg, y, leftW, S(24), TRUE); y += S(28);
+    MoveWindow(g_phoneStatus, mg, y, leftW, S(60), TRUE); y += S(64);
+    MoveWindow(g_ipLabel, mg, y + S(4), S(210), S(22), TRUE);
+    MoveWindow(g_ipEdit, mg + S(214), y, S(150), S(26), TRUE);
+    MoveWindow(g_ipBtn, mg + S(372), y, S(120), S(26), TRUE);
+    y += S(36);
+    MoveWindow(g_logEdit, mg, y, leftW, std::max(S(60), ch - y - mg), TRUE);
+    InvalidateRect(hwnd, nullptr, TRUE);
+}
+
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
-    case WM_CREATE:
-        g_status = CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE, 10, 8, 640, 22, hwnd, nullptr, nullptr, nullptr);
-        g_stats = CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE, 10, 398, 640, 20, hwnd, nullptr, nullptr, nullptr);
-        g_phoneStatus = CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE, 10, 420, 640, 54, hwnd, nullptr, nullptr, nullptr);
-        CreateWindowW(L"STATIC", L"Manual IP (only if auto fails)", WS_CHILD | WS_VISIBLE, 10, 480, 190, 22, hwnd, nullptr, nullptr, nullptr);
-        g_ipEdit = CreateWindowW(L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER, 205, 478, 140, 24, hwnd, nullptr, nullptr, nullptr);
-        CreateWindowW(L"BUTTON", L"Connect Wi-Fi", WS_CHILD | WS_VISIBLE, 355, 478, 110, 24, hwnd, (HMENU)ID_CONNECT, nullptr, nullptr);
+    case WM_CREATE: {
+        HINSTANCE inst = GetModuleHandleW(nullptr);
+        g_sc = GetDpiForWindow(hwnd) / 96.0;
+        auto mkfont = [&](int px, int weight, const wchar_t* face) {
+            return CreateFontW(-S(px), 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, face); };
+        g_font = mkfont(14, FW_NORMAL, L"Segoe UI");
+        g_fontBold = mkfont(14, FW_SEMIBOLD, L"Segoe UI");
+        g_fontTitle = mkfont(24, FW_SEMIBOLD, L"Segoe UI");
+        g_fontMono = mkfont(13, FW_NORMAL, L"Consolas");
+        g_bgBrush = CreateSolidBrush(kBg);
+        g_whiteBrush = CreateSolidBrush(RGB(255, 255, 255));
+
+        auto st = [&](const wchar_t* t) { return CreateWindowW(L"STATIC", t, WS_CHILD | WS_VISIBLE, 0, 0, 10, 10, hwnd, nullptr, inst, nullptr); };
+        g_title = st(L"CloudeCam");
+        g_status = st(L"");
+        g_stats = st(L"");
+        g_phoneStatus = st(L"");
+        g_ipLabel = st(L"Manual IP (only if auto fails)");
+        g_ipEdit = CreateWindowW(L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER, 0, 0, 10, 10, hwnd, nullptr, inst, nullptr);
+        g_ipBtn = CreateWindowW(L"BUTTON", L"Connect Wi-Fi", WS_CHILD | WS_VISIBLE, 0, 0, 10, 10, hwnd, (HMENU)ID_CONNECT, inst, nullptr);
         g_logEdit = CreateWindowW(L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
-                                  10, 508, 640, 226, hwnd, nullptr, nullptr, nullptr);
+                                  0, 0, 10, 10, hwnd, nullptr, inst, nullptr);
+
+        g_panel = CreateWindowExW(0, L"CloudeCamPanel", L"", WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_CLIPCHILDREN,
+                                  0, 0, S(410), 100, hwnd, nullptr, inst, nullptr);
         ctl::g_send = [](const std::string& j) { SendToPhone(j); };
-        CreateWindowW(L"STATIC", L"iPHONE CONTROLS (mirrors the phone app)", WS_CHILD | WS_VISIBLE, 670, 8, 400, 20, hwnd, nullptr, nullptr, nullptr);
-        ctl::Create(hwnd, GetModuleHandleW(nullptr), 670, 320, 34);
-        ctl::CreateExtra(hwnd, GetModuleHandleW(nullptr), 670, 320, 34 + 17 * 28, 34 + 17 * 28);
-        EnumChildWindows(hwnd, [](HWND c, LPARAM l) -> BOOL { SendMessageW(c, WM_SETFONT, l, TRUE); return TRUE; }, (LPARAM)GetStockObject(DEFAULT_GUI_FONT));
+        g_panelContentH = ctl::Create(g_panel, inst, g_sc, S(410) - GetSystemMetrics(SM_CXVSCROLL));
+
+        EnumChildWindows(hwnd, [](HWND c, LPARAM l) -> BOOL { SendMessageW(c, WM_SETFONT, l, TRUE); return TRUE; }, (LPARAM)g_font);
+        SendMessageW(g_title, WM_SETFONT, (WPARAM)g_fontTitle, TRUE);
+        SendMessageW(g_status, WM_SETFONT, (WPARAM)g_fontBold, TRUE);
+        SendMessageW(g_logEdit, WM_SETFONT, (WPARAM)g_fontMono, TRUE);
+        for (HWND hd : ctl::g_headings) SendMessageW(hd, WM_SETFONT, (WPARAM)g_fontBold, TRUE);
+        Layout(hwnd);
         SetTimer(hwnd, 1, 66, nullptr);
         return 0;
+    }
+    case WM_SIZE:
+        if (g_panel && wp != SIZE_MINIMIZED) Layout(hwnd);
+        return 0;
+    case WM_GETMINMAXINFO: {
+        auto* mm = (MINMAXINFO*)lp;
+        mm->ptMinTrackSize.x = S(1000); mm->ptMinTrackSize.y = S(640);
+        return 0;
+    }
+    case WM_ERASEBKGND: {
+        RECT r; GetClientRect(hwnd, &r);
+        FillRect((HDC)wp, &r, g_bgBrush);
+        return 1;
+    }
+    case WM_CTLCOLORSTATIC: {
+        HDC dc = (HDC)wp;
+        SetBkColor(dc, kBg);
+        SetTextColor(dc, (HWND)lp == g_title ? kAccent : kText);
+        return (LRESULT)g_bgBrush;
+    }
     case WM_COMMAND:
         if (LOWORD(wp) == ID_CONNECT) {
             wchar_t buf[128]; GetWindowTextW(g_ipEdit, buf, 128);
@@ -348,26 +474,25 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         ctl::Update(j);
         g_angle = atoi(ctl::Raw(j, "angle").c_str()) & 3;
         g_mirror = ctl::Raw(j, "mirror") == "true";
-        std::string st = ctl::Raw(j, "status");
-        std::wstring w(st.begin(), st.end());
-        std::string sa = ctl::Raw(j, "stabActive");
-        w += L"  |  Stabilization active: " + std::wstring(sa.begin(), sa.end());
-        std::string cf = ctl::Raw(j, "capFps"), ef = ctl::Raw(j, "encFps"), ew = ctl::Raw(j, "encW"), eh = ctl::Raw(j, "encH");
-        std::string pf = "  |  phone capture " + cf + " / encode " + ef + " fps, stream " + ew + "x" + eh;
-        w += std::wstring(pf.begin(), pf.end());
-        std::string ha = ctl::Raw(j, "hdrActive"), la = ctl::Raw(j, "lowLightActive"), nt = ctl::Raw(j, "note");
-        std::string ex = "  |  HDR " + std::string(ha == "true" ? "on" : "off") + ", low-light boost " + (la == "true" ? "active" : "idle");
-        if (!nt.empty()) ex += "  |  NOTE: " + nt;
-        w += std::wstring(ex.begin(), ex.end());
-        SetWindowTextW(g_phoneStatus, (L"Phone: " + w).c_str());
+        auto W = [](const std::string& s) { return std::wstring(s.begin(), s.end()); };
+        std::string nt = ctl::Raw(j, "note");
+        std::wstring w = L"Phone: " + W(ctl::Raw(j, "status"));
+        w += L"\r\ncapture " + W(ctl::Raw(j, "capFps")) + L" fps, encode " + W(ctl::Raw(j, "encFps")) + L" fps, dropped " + W(ctl::Raw(j, "dropped")) +
+             L"/s, stream " + W(ctl::Raw(j, "encW")) + L"x" + W(ctl::Raw(j, "encH")) +
+             L"  |  stabilization: " + W(ctl::Raw(j, "stabActive")) +
+             L"  |  HDR " + (ctl::Raw(j, "hdrActive") == "true" ? L"on" : L"off") +
+             L", low-light " + (ctl::Raw(j, "lowLightActive") == "true" ? L"active" : L"idle");
+        if (!nt.empty()) w += L"\r\nNOTE: " + W(nt);
+        SetWindowTextW(g_phoneStatus, w.c_str());
         return 0;
     }
     case WM_LBUTTONDOWN: {   // tap-to-focus on the preview
         int mx = GET_X_LPARAM(lp), my = GET_Y_LPARAM(lp);
         std::vector<uint32_t> px; int pw = 0, ph = 0;
+        const int PW = g_pv.right - g_pv.left, PH = g_pv.bottom - g_pv.top;
         if (g_sock != INVALID_SOCKET && g_bridge.GetPreview(px, pw, ph)) {
-            double sc = std::min((double)PV_W / pw, (double)PV_H / ph);
-            double dw = pw * sc, dh = ph * sc, ox = PV_X + (PV_W - dw) / 2, oy = PV_Y + (PV_H - dh) / 2;
+            double sc = std::min((double)PW / pw, (double)PH / ph);
+            double dw = pw * sc, dh = ph * sc, ox = g_pv.left + (PW - dw) / 2, oy = g_pv.top + (PH - dh) / 2;
             double x = (mx - ox) / dw, y = (my - oy) / dh;
             if (x >= 0 && x <= 1 && y >= 0 && y <= 1) {
                 if (g_mirror) x = 1 - x;
@@ -395,35 +520,38 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (now - t0 >= 1000) {
             double dt = (now - t0) / 1000.0;
             uint64_t p = g_rxPackets, b = g_rxBytes, d = g_decoded, s = g_bridge.Sent();
-            wchar_t buf[256];
-            swprintf(buf, 256, L"PC receiving %.0f fps  %.1f Mbps  |  decoded %.0f fps  |  to virtual cam %.0f fps  |  %s",
-                     (p - p0) / dt, (b - b0) * 8.0 / dt / 1e6, (d - d0) / dt, (s - s0) / dt,
+            uint64_t dn = g_decodeN.exchange(0), du = g_decodeUs.exchange(0);
+            wchar_t buf[320];
+            swprintf(buf, 320, L"PC: receive %.0f fps  %.1f Mbps  |  decode %.0f fps (%.1f ms/frame)  |  virtual cam %.0f fps  |  %s",
+                     (p - p0) / dt, (b - b0) * 8.0 / dt / 1e6, (d - d0) / dt, dn ? du / 1000.0 / dn : 0.0, (s - s0) / dt,
                      g_sock != INVALID_SOCKET ? L"linked" : L"no phone");
             SetWindowTextW(g_stats, buf);
             p0 = p; b0 = b; d0 = d; s0 = s; t0 = now;
         }
-        RECT r{ PV_X, PV_Y, PV_X + PV_W, PV_Y + PV_H };
-        InvalidateRect(hwnd, &r, FALSE);
+        InvalidateRect(hwnd, &g_pv, FALSE);
         return 0;
     }
     case WM_PAINT: {
         PAINTSTRUCT ps; HDC dc = BeginPaint(hwnd, &ps);
-        std::vector<uint32_t> px; int pw = 0, ph = 0;
-        HDC mem = CreateCompatibleDC(dc);
-        HBITMAP bmp = CreateCompatibleBitmap(dc, PV_W, PV_H);
-        HGDIOBJ old = SelectObject(mem, bmp);
-        RECT area{ 0, 0, PV_W, PV_H };
-        FillRect(mem, &area, (HBRUSH)GetStockObject(BLACK_BRUSH));
-        if (g_bridge.GetPreview(px, pw, ph)) {
-            // keep the video's own aspect ratio (letterbox) - never stretch
-            double sc = std::min((double)PV_W / pw, (double)PV_H / ph);
-            int dw = (int)(pw * sc), dh = (int)(ph * sc);
-            BITMAPINFO bi{}; bi.bmiHeader = { sizeof(BITMAPINFOHEADER), pw, -ph, 1, 32, BI_RGB };
-            SetStretchBltMode(mem, HALFTONE);
-            StretchDIBits(mem, (PV_W - dw) / 2, (PV_H - dh) / 2, dw, dh, 0, 0, pw, ph, px.data(), &bi, DIB_RGB_COLORS, SRCCOPY);
+        const int PW = g_pv.right - g_pv.left, PH = g_pv.bottom - g_pv.top;
+        if (PW > 0 && PH > 0) {
+            std::vector<uint32_t> px; int pw = 0, ph = 0;
+            HDC mem = CreateCompatibleDC(dc);
+            HBITMAP bmp = CreateCompatibleBitmap(dc, PW, PH);
+            HGDIOBJ old = SelectObject(mem, bmp);
+            RECT area{ 0, 0, PW, PH };
+            FillRect(mem, &area, (HBRUSH)GetStockObject(BLACK_BRUSH));
+            if (g_bridge.GetPreview(px, pw, ph)) {
+                // keep the video's own aspect ratio (letterbox) - never stretch
+                double sc = std::min((double)PW / pw, (double)PH / ph);
+                int dw = (int)(pw * sc), dh = (int)(ph * sc);
+                BITMAPINFO bi{}; bi.bmiHeader = { sizeof(BITMAPINFOHEADER), pw, -ph, 1, 32, BI_RGB };
+                SetStretchBltMode(mem, HALFTONE);
+                StretchDIBits(mem, (PW - dw) / 2, (PH - dh) / 2, dw, dh, 0, 0, pw, ph, px.data(), &bi, DIB_RGB_COLORS, SRCCOPY);
+            }
+            BitBlt(dc, g_pv.left, g_pv.top, PW, PH, mem, 0, 0, SRCCOPY);   // one blit = no flicker
+            SelectObject(mem, old); DeleteObject(bmp); DeleteDC(mem);
         }
-        BitBlt(dc, PV_X, PV_Y, PV_W, PV_H, mem, 0, 0, SRCCOPY);   // one blit = no flicker
-        SelectObject(mem, old); DeleteObject(bmp); DeleteDC(mem);
         EndPaint(hwnd, &ps);
         return 0;
     }
@@ -448,10 +576,17 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
 
     WNDCLASSW wc{};
     wc.lpfnWndProc = WndProc; wc.hInstance = inst; wc.lpszClassName = L"CloudeCamWnd";
-    wc.hCursor = LoadCursor(nullptr, IDC_ARROW); wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+    wc.hCursor = LoadCursor(nullptr, IDC_ARROW); wc.hbrBackground = nullptr;
+    wc.hIcon = LoadIcon(nullptr, IDI_APPLICATION);
     RegisterClassW(&wc);
-    g_hwnd = CreateWindowW(L"CloudeCamWnd", L"CloudeCam", WS_OVERLAPPEDWINDOW & ~WS_THICKFRAME & ~WS_MAXIMIZEBOX,
-                           CW_USEDEFAULT, CW_USEDEFAULT, 1340, 790, nullptr, nullptr, inst, nullptr);
+    WNDCLASSW pc{};
+    pc.lpfnWndProc = PanelProc; pc.hInstance = inst; pc.lpszClassName = L"CloudeCamPanel";
+    pc.hCursor = LoadCursor(nullptr, IDC_ARROW); pc.hbrBackground = nullptr;
+    RegisterClassW(&pc);
+    SetProcessDPIAware();
+    g_sc = GetDpiForSystem() / 96.0;
+    g_hwnd = CreateWindowW(L"CloudeCamWnd", L"CloudeCam - iPhone camera", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+                           CW_USEDEFAULT, CW_USEDEFAULT, S(1420), S(860), nullptr, nullptr, inst, nullptr);
     ShowWindow(g_hwnd, show);
 
     g_bridge.Start();

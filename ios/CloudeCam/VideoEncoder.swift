@@ -15,14 +15,16 @@ final class VideoEncoder {
         invalidate()
         self.codec = codec
         var s: VTCompressionSession?
+        // Apple's low-latency rate control is capped at roughly 50 fps for 4K HEVC (that was the "4K60 gives 48 fps" bug).
+        // Keep it up to 1080p120 / 4K30 pixel rates; above that use the normal real-time encoder (still no frame delay).
+        let pixelRate = Double(width) * Double(height) * Double(fps)
+        var spec: [String: Any] = [kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder as String: true]
+        if pixelRate <= 1920.0 * 1080.0 * 120.0 * 1.01 { spec[kVTVideoEncoderSpecification_EnableLowLatencyRateControl as String] = true }
         let status = VTCompressionSessionCreate(
             allocator: kCFAllocatorDefault,
             width: Int32(width), height: Int32(height),
             codecType: codec == .hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264,
-            encoderSpecification: [
-                kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder as String: true,
-                kVTVideoEncoderSpecification_EnableLowLatencyRateControl as String: true
-            ] as CFDictionary,
+            encoderSpecification: spec as CFDictionary,
             imageBufferAttributes: nil,
             compressedDataAllocator: nil,
             outputCallback: nil, refcon: nil,

@@ -279,8 +279,7 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         }
     }
 
-    /// Portrait/landscape without turning the phone. Square-sensor cameras (iPhone 17 front) crop natively to 9:16 / 16:9;
-    /// every other camera rotates the output buffers (0, 90, 180, 270).
+    /// Rotates the output picture (0, 90, 180, 270) - what you'd get turning the phone.
     func setRotation(_ angle: CGFloat) {
         sessionQueue.async {
             self.rotation = angle
@@ -289,25 +288,44 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     }
 
     private func applyOrientation(_ dev: AVCaptureDevice) {
-        let portrait = rotation == 90 || rotation == 270
-        var connAngle = rotation
-        let f = dev.activeFormat
-        if f.supportedDynamicAspectRatios.contains(.ratio9x16) && f.supportedDynamicAspectRatios.contains(.ratio16x9) {
-            if (try? dev.lockForConfiguration()) != nil {
-                dev.setDynamicAspectRatio(portrait ? .ratio9x16 : .ratio16x9, completionHandler: nil)
-                dev.unlockForConfiguration()
-            }
-            connAngle = (rotation == 180 || rotation == 270) ? 180 : 0
+        if let conn = output.connection(with: .video), conn.isVideoRotationAngleSupported(rotation) { conn.videoRotationAngle = rotation }
+    }
+
+    static let cropNames = ["16:9", "9:16", "1:1", "4:3", "3:4"]
+    private var cropIndex = 0
+
+    /// Center Stage front camera (square sensor): crop the sensor to a different aspect ratio. No rotation involved.
+    func setCrop(_ index: Int) {
+        sessionQueue.async {
+            self.cropIndex = index
+            if let d = self.device { self.applyCrop(d) }
         }
-        if let conn = output.connection(with: .video), conn.isVideoRotationAngleSupported(connAngle) { conn.videoRotationAngle = connAngle }
+    }
+
+    /// Returns false when the active format has no dynamic aspect ratio (only square-sensor front formats do).
+    @discardableResult
+    private func applyCrop(_ dev: AVCaptureDevice) -> Bool {
+        let all: [AVCaptureDevice.AspectRatio] = [.ratio16x9, .ratio9x16, .ratio1x1, .ratio4x3, .ratio3x4]
+        let want = all[max(0, min(all.count - 1, cropIndex))]
+        let f = dev.activeFormat
+        guard f.supportedDynamicAspectRatios.contains(want) else { return false }
+        if (try? dev.lockForConfiguration()) != nil {
+            dev.setDynamicAspectRatio(want, completionHandler: nil)
+            dev.unlockForConfiguration()
+        }
+        return true
     }
 
     /// Re-applies Low-light boost / Video HDR / Center Stage / torch after every (re)configuration and records what's unsupported.
     private func applyDeviceSettings(_ dev: AVCaptureDevice, cinematic: Bool) {
         var notes: [String] = []
         if (try? dev.lockForConfiguration()) != nil {
-            if dev.isLowLightBoostSupported { dev.automaticallyEnablesLowLightBoostWhenAvailable = lowLightWanted }
-            else if lowLightWanted { notes.append("Low-light boost isn't offered by this camera/mode (needs ~30 fps or less)") }
+            // Low-light boost and auto frame rate both lower the frame rate in dim scenes: keep them off above 30 fps.
+            let fpsNow = dev.activeVideoMinFrameDuration.seconds > 0 ? 1 / dev.activeVideoMinFrameDuration.seconds : 30
+            if dev.activeFormat.isAutoVideoFrameRateSupported { dev.isAutoVideoFrameRateEnabled = false }
+            if dev.isLowLightBoostSupported { dev.automaticallyEnablesLowLightBoostWhenAvailable = lowLightWanted && fpsNow <= 31 }
+            if lowLightWanted && fpsNow > 31 { notes.append("Low-light boost is off above 30 fps (it would lower the frame rate)") }
+            else if !dev.isLowLightBoostSupported && lowLightWanted { notes.append("Low-light boost isn't offered by this camera/mode (needs ~30 fps or less)") }
             if dev.activeFormat.isVideoHDRSupported {
                 dev.automaticallyAdjustsVideoHDREnabled = false
                 dev.isVideoHDREnabled = hdrWanted
@@ -327,6 +345,8 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
             AVCaptureDevice.centerStageControlMode = .app
             AVCaptureDevice.isCenterStageEnabled = false
         }
+        if cropIndex != 0 && !applyCrop(dev) { notes.append("Crop \(Self.cropNames[cropIndex]) needs the Center Stage front camera (not this camera/format)") }
+        else if cropIndex == 0 { applyCrop(dev) }
         unsupportedNote = notes.joined(separator: "; ")
     }
 

@@ -4,13 +4,14 @@ import PhotosUI
 
 struct PreviewView: UIViewRepresentable {
     let session: AVCaptureSession
+    var enabled = true
     func makeUIView(context: Context) -> PreviewUIView {
         let v = PreviewUIView()
         v.previewLayer.session = session
         v.previewLayer.videoGravity = .resizeAspect
         return v
     }
-    func updateUIView(_ uiView: PreviewUIView, context: Context) {}
+    func updateUIView(_ uiView: PreviewUIView, context: Context) { uiView.previewLayer.connection?.isEnabled = enabled }
 }
 
 final class PreviewUIView: UIView {
@@ -27,7 +28,7 @@ struct ContentView: View {
     var body: some View {
         ZStack(alignment: .bottom) {
             GeometryReader { geo in
-                PreviewView(session: e.camera.session)
+                PreviewView(session: e.camera.session, enabled: !e.dimScreen)
                     .contentShape(Rectangle())
                     .onTapGesture { p in
                         e.tapFocus(CGPoint(x: p.x / geo.size.width, y: p.y / geo.size.height))
@@ -40,7 +41,7 @@ struct ContentView: View {
                     .font(.footnote)
             }
             .padding(10)
-            .background(.ultraThinMaterial)
+            .background(Color.black.opacity(0.65))
         }
         .overlay {
             if e.dimScreen {
@@ -115,7 +116,8 @@ struct ContentView: View {
                 slider("Exposure \(String(format: "%+.1f", e.exposureBias)) EV", $e.exposureBias, -3...3)
                 slider("Flash \(Int(e.torchPct))%", $e.torchPct, 0...100)
                 HStack {
-                    Picker("View", selection: $e.orientation) { Text("16:9").tag(0); Text("9:16").tag(1); Text("16:9 flip").tag(2); Text("9:16 flip").tag(3) }.pickerStyle(.menu)
+                    Picker("Crop", selection: $e.crop) { ForEach(0..<CameraController.cropNames.count, id: \.self) { Text(CameraController.cropNames[$0]).tag($0) } }.pickerStyle(.menu)
+                    Picker("Rotate", selection: $e.orientation) { Text("0°").tag(0); Text("90°").tag(1); Text("180°").tag(2); Text("270°").tag(3) }.pickerStyle(.menu)
                     Toggle("Mirror", isOn: $e.mirrored)
                 }.font(.footnote)
                 HStack {

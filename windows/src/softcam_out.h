@@ -57,10 +57,11 @@ private:
         while (running_) {
             next += std::chrono::microseconds(16667);
             std::this_thread::sleep_until(next);
-            uint32_t sw = 0, sh = 0; uint64_t seq = 0;
-            if (!bridge_->CopyLatest(src, sw, sh, seq) || seq == lastSeq) continue;
+            uint64_t seq = 0;
+            auto fr = bridge_->Latest(seq);
+            if (!fr || seq == lastSeq) continue;
             lastSeq = seq;
-            Nv12FitScale(src.data(), sw, sh, fit.data(), W, H);
+            Nv12FitScale(fr->data.get(), fr->w, fr->h, fit.data(), W, H);
             const uint8_t* Y = fit.data();
             const uint8_t* UV = Y + (size_t)W * H;
             for (int y = 0; y < H; ++y) {

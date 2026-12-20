@@ -91,8 +91,8 @@ inline std::vector<Item>& Items() {
         chk("lowLight", L"Low-light boost", 0);
         chk("hdr", L"Video HDR", 0);
         chk("centerStage", L"Center Stage (front)", 0);
-        cmb("angle", L"Orientation", 0, nullptr, nullptr, {"Landscape", "Portrait", "Landscape flipped", "Portrait flipped"}, true);
-        cmb("aspect", L"Aspect", 0, nullptr, nullptr, {"16:9 landscape", "9:16 portrait"}, true);
+        cmb("angle", L"Rotate picture", 0, nullptr, nullptr, {"0 (normal)", "90", "180", "270"}, true);
+        cmb("crop", L"Center Stage crop", 0, nullptr, nullptr, {"16:9 wide", "9:16 tall", "1:1 square", "4:3", "3:4"}, true);
         chk("mirror", L"Mirror", 0);
         // column 1: exposure + look
         sld("ev", L"Exposure comp. (EV)", -4, 4, 1);
@@ -126,50 +126,59 @@ inline void Send(const Item& it, const std::string& jsonValue) {
     if (g_send) g_send(std::string("{\"cmd\":\"set\",\"key\":\"") + it.key + "\",\"value\":" + jsonValue + "}");
 }
 
-inline void Create(HWND parent, HINSTANCE inst, int colX0, int colW, int top) {
+inline std::vector<HWND> g_headings;
+constexpr int kZoomBase = 4001;      // 4001..4005 zoom presets
+constexpr int kResetId = 4010;
+inline constexpr double kZoomPresets[5] = { 0.5, 1, 2, 3, 5 };
+inline HWND g_extra[6] = {};
+
+// Builds the whole control list as one scrollable column. Returns the content height (px).
+inline int Create(HWND panel, HINSTANCE inst, double sc, int panelW) {
     INITCOMMONCONTROLSEX ic{ sizeof(ic), ICC_BAR_CLASSES };
     InitCommonControlsEx(&ic);
-    int y[2] = { top, top };
-    int idx = 0;
+    auto S = [&](int v) { return (int)(v * sc + 0.5); };
+    const int pad = S(18), labelW = S(132), ctlX = pad + labelW, valW = S(54);
+    int y = S(14), idx = 0, lastCol = -1;
     for (auto& it : Items()) {
-        int x = colX0 + it.col * colW;
-        int& yy = y[it.col];
+        if (it.col != lastCol) {
+            lastCol = it.col;
+            if (it.col == 1) y += S(10);
+            HWND hd = CreateWindowW(L"STATIC", it.col == 0 ? L"CAMERA" : L"EXPOSURE, FOCUS & LOOK", WS_CHILD | WS_VISIBLE, pad, y, panelW - 2 * pad, S(22), panel, nullptr, inst, nullptr);
+            g_headings.push_back(hd);
+            y += S(30);
+        }
         HMENU id = (HMENU)(INT_PTR)(kBaseId + idx++);
         if (it.kind == CHECK) {
-            it.h = CreateWindowW(L"BUTTON", it.label, WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, x, yy, colW - 12, 22, parent, id, inst, nullptr);
+            it.h = CreateWindowW(L"BUTTON", it.label, WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, pad, y, panelW - 2 * pad, S(24), panel, id, inst, nullptr);
         } else if (it.kind == COMBO) {
-            CreateWindowW(L"STATIC", it.label, WS_CHILD | WS_VISIBLE, x, yy + 3, 100, 20, parent, nullptr, inst, nullptr);
-            it.h = CreateWindowW(L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL, x + 102, yy, colW - 118, 220, parent, id, inst, nullptr);
+            CreateWindowW(L"STATIC", it.label, WS_CHILD | WS_VISIBLE, pad, y + S(4), labelW, S(22), panel, nullptr, inst, nullptr);
+            it.h = CreateWindowW(L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL, ctlX, y, panelW - ctlX - pad, S(300), panel, id, inst, nullptr);
             for (auto& f : it.fixed) {
                 it.values.push_back(f);
                 std::wstring w(f.begin(), f.end());
                 SendMessageW(it.h, CB_ADDSTRING, 0, (LPARAM)w.c_str());
             }
         } else {
-            CreateWindowW(L"STATIC", it.label, WS_CHILD | WS_VISIBLE, x, yy + 3, 100, 20, parent, nullptr, inst, nullptr);
-            it.h = CreateWindowW(TRACKBAR_CLASSW, L"", WS_CHILD | WS_VISIBLE | TBS_HORZ | TBS_NOTICKS, x + 100, yy, colW - 170, 24, parent, id, inst, nullptr);
+            CreateWindowW(L"STATIC", it.label, WS_CHILD | WS_VISIBLE, pad, y + S(4), labelW, S(22), panel, nullptr, inst, nullptr);
+            it.h = CreateWindowW(TRACKBAR_CLASSW, L"", WS_CHILD | WS_VISIBLE | TBS_HORZ | TBS_NOTICKS, ctlX, y, panelW - ctlX - pad - valW, S(26), panel, id, inst, nullptr);
             SendMessageW(it.h, TBM_SETRANGE, TRUE, MAKELONG(0, 1000));
-            it.val = CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE, x + colW - 66, yy + 3, 56, 20, parent, nullptr, inst, nullptr);
+            it.val = CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_RIGHT, panelW - pad - valW, y + S(4), valW, S(22), panel, nullptr, inst, nullptr);
             it.curLo = it.lo; it.curHi = it.hi;
         }
-        yy += 28;
         EnableWindow(it.h, FALSE);
+        y += S(32);
+        if (std::string(it.key) == "zoom") {   // quick zoom presets right under the slider
+            const wchar_t* names[5] = { L"0.5x", L"1x", L"2x", L"3x", L"5x" };
+            int bw = (panelW - ctlX - pad - S(4) * 4) / 5;
+            for (int i = 0; i < 5; ++i)
+                g_extra[i] = CreateWindowW(L"BUTTON", names[i], WS_CHILD | WS_VISIBLE | WS_DISABLED, ctlX + i * (bw + S(4)), y, bw, S(26), panel, (HMENU)(INT_PTR)(kZoomBase + i), inst, nullptr);
+            y += S(34);
+        }
     }
-    HFONT f = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
-    EnumChildWindows(parent, [](HWND c, LPARAM l) -> BOOL { SendMessageW(c, WM_SETFONT, l, TRUE); return TRUE; }, (LPARAM)f);
-}
-
-constexpr int kZoomBase = 4001;      // 4001..4005 zoom presets
-constexpr int kResetId = 4010;
-inline constexpr double kZoomPresets[5] = { 0.5, 1, 2, 3, 5 };
-inline HWND g_extra[6] = {};
-
-inline void CreateExtra(HWND parent, HINSTANCE inst, int x0, int colW, int yCol0, int yCol1) {
-    CreateWindowW(L"STATIC", L"Zoom presets", WS_CHILD | WS_VISIBLE, x0, yCol0 + 4, 90, 20, parent, nullptr, inst, nullptr);
-    const wchar_t* names[5] = { L"0.5x", L"1x", L"2x", L"3x", L"5x" };
-    for (int i = 0; i < 5; ++i)
-        g_extra[i] = CreateWindowW(L"BUTTON", names[i], WS_CHILD | WS_VISIBLE | WS_DISABLED, x0 + 92 + i * 44, yCol0, 42, 24, parent, (HMENU)(INT_PTR)(kZoomBase + i), inst, nullptr);
-    g_extra[5] = CreateWindowW(L"BUTTON", L"Reset all adjustments", WS_CHILD | WS_VISIBLE | WS_DISABLED, x0 + colW, yCol1, 200, 26, parent, (HMENU)(INT_PTR)kResetId, inst, nullptr);
+    y += S(8);
+    g_extra[5] = CreateWindowW(L"BUTTON", L"Reset all adjustments", WS_CHILD | WS_VISIBLE | WS_DISABLED, pad, y, panelW - 2 * pad, S(32), panel, (HMENU)(INT_PTR)kResetId, inst, nullptr);
+    y += S(32) + S(24);
+    return y;
 }
 
 inline void OnButton(int id) {

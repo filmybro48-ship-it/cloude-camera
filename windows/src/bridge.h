@@ -6,6 +6,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <memory>
 #include <cstring>
 #include <mutex>
 #include <thread>
@@ -30,27 +31,51 @@ public:
 
     bool ClientConnected() const { return connected_; }
 
+    struct Frame {
+        std::unique_ptr<uint8_t[]> data;
+        size_t cap = 0, size = 0;
+        uint32_t w = 0, h = 0;
+        int64_t pts = 0;
+    };
+
     void Push(const uint8_t* base, uint32_t stride, uint32_t planeH, uint32_t w, uint32_t h, int64_t pts) {
-        if (w == 0 || h == 0 || (w & 1) || (h & 1) || w > 7680 || h > 4320) return;
+        if (w == 0 || h == 0 || (w & 1) || (h & 1) || w > 7680 || h > 7680) return;
+        const size_t need = (size_t)w * h * 3 / 2;
+        // Reuse a buffer nobody is reading (the pool avoids a 12 MB malloc + zero-fill per 4K frame).
+        std::shared_ptr<Frame> f;
+        for (auto& p : pool_) if (p.use_count() == 1 && p->cap >= need) { f = p; break; }
+        if (!f) {
+            f = std::make_shared<Frame>();
+            f->data.reset(new uint8_t[need]);     // uninitialised on purpose
+            f->cap = need;
+            if (pool_.size() < 6) pool_.push_back(f);
+        }
+        f->size = need; f->w = w; f->h = h; f->pts = pts;
+        for (uint32_t y = 0; y < h; ++y) memcpy(f->data.get() + (size_t)y * w, base + (size_t)y * stride, w);
+        const uint8_t* uv = base + (size_t)stride * planeH;
+        uint8_t* duv = f->data.get() + (size_t)w * h;
+        for (uint32_t y = 0; y < h / 2; ++y) memcpy(duv + (size_t)y * w, uv + (size_t)y * stride, w);
         {
             std::lock_guard<std::mutex> lk(m_);
-            if (pending_) dropped_++;
-            w_ = w; h_ = h;
-            latest_.resize((size_t)w * h * 3 / 2);
-            for (uint32_t y = 0; y < h; ++y) memcpy(&latest_[(size_t)y * w], base + (size_t)y * stride, w);
-            const uint8_t* uv = base + (size_t)stride * planeH;
-            uint8_t* duv = latest_.data() + (size_t)w * h;
-            for (uint32_t y = 0; y < h / 2; ++y) memcpy(duv + (size_t)y * w, uv + (size_t)y * stride, w);
-            pts_ = pts;
+            latest_ = f;
             pending_ = true;
             frames_++;
-            BuildPreview();
         }
-        cv_.notify_one();
+        cv_.notify_all();
+        // Preview at most ~30x/s and outside the lock, so it never slows the video path.
+        auto now = std::chrono::steady_clock::now();
+        if (now - lastPreview_ >= std::chrono::milliseconds(33)) { lastPreview_ = now; BuildPreview(*f); }
+    }
+
+    /// Latest decoded frame (shared, read-only). `seq` increments for every new frame.
+    std::shared_ptr<Frame> Latest(uint64_t& seq) {
+        std::lock_guard<std::mutex> lk(m_);
+        seq = frames_;
+        return latest_;
     }
 
     bool GetPreview(std::vector<uint32_t>& out, int& pw, int& ph) {
-        std::lock_guard<std::mutex> lk(m_);
+        std::lock_guard<std::mutex> lk(pm_);
         if (preview_.empty()) return false;
         out = preview_; pw = pw_; ph = ph_;
         return true;
@@ -59,33 +84,30 @@ public:
     uint64_t Frames() const { return frames_; }
     uint64_t Sent() const { return sent_; }
 
-    bool CopyLatest(std::vector<uint8_t>& out, uint32_t& w, uint32_t& h, uint64_t& seq) {
-        std::lock_guard<std::mutex> lk(m_);
-        if (latest_.empty()) return false;
-        out = latest_; w = w_; h = h_; seq = frames_;
-        return true;
-    }
-
 private:
-    void BuildPreview() {   // 640 wide, same aspect as the video, BGRA, nearest sampling (m_ held)
-        if ((frames_ & 1) && !preview_.empty()) return;   // every 2nd frame is plenty
-        pw_ = 640; ph_ = (int)((uint64_t)640 * h_ / w_) & ~1;
-        if (ph_ < 2) ph_ = 2;
-        preview_.resize((size_t)pw_ * ph_);
-        const uint8_t* Y = latest_.data();
-        const uint8_t* UV = Y + (size_t)w_ * h_;
-        for (int y = 0; y < ph_; ++y)
-            for (int x = 0; x < pw_; ++x) {
-                uint32_t sx = (uint32_t)((uint64_t)x * w_ / pw_) & ~1u, sy = (uint32_t)((uint64_t)y * h_ / ph_);
-                int yy = Y[(size_t)sy * w_ + sx] - 16;
-                int u = UV[(size_t)(sy / 2) * w_ + sx] - 128;
-                int v = UV[(size_t)(sy / 2) * w_ + sx + 1] - 128;
+    void BuildPreview(const Frame& f) {   // 640 wide, same aspect as the video, BGRA, nearest sampling
+        const int pw = 640;
+        int ph = (int)((uint64_t)pw * f.h / f.w) & ~1;
+        if (ph < 2) ph = 2;
+        std::vector<uint32_t> out((size_t)pw * ph);
+        const uint8_t* Y = f.data.get();
+        const uint8_t* UV = Y + (size_t)f.w * f.h;
+        for (int y = 0; y < ph; ++y) {
+            uint32_t sy = (uint32_t)((uint64_t)y * f.h / ph);
+            for (int x = 0; x < pw; ++x) {
+                uint32_t sx = (uint32_t)((uint64_t)x * f.w / pw) & ~1u;
+                int yy = Y[(size_t)sy * f.w + sx] - 16;
+                int u = UV[(size_t)(sy / 2) * f.w + sx] - 128;
+                int v = UV[(size_t)(sy / 2) * f.w + sx + 1] - 128;
                 int r = (298 * yy + 409 * v + 128) >> 8;
                 int g = (298 * yy - 100 * u - 208 * v + 128) >> 8;
-                int b = (298 * yy + 516 * u + 128) >> 8;
+                int bl = (298 * yy + 516 * u + 128) >> 8;
                 auto c = [](int t) { return (uint32_t)(t < 0 ? 0 : t > 255 ? 255 : t); };
-                preview_[(size_t)y * pw_ + x] = (c(r) << 16) | (c(g) << 8) | c(b);
+                out[(size_t)y * pw + x] = (c(r) << 16) | (c(g) << 8) | c(bl);
             }
+        }
+        std::lock_guard<std::mutex> lk(pm_);
+        preview_.swap(out); pw_ = pw; ph_ = ph;
     }
 
     void Run() {
@@ -111,18 +133,18 @@ private:
     }
 
     void Serve(SOCKET c) {
-        std::vector<uint8_t> frame;
+        uint64_t lastSeq = 0;
         while (running_) {
-            VcamFrameHeader h{};
+            std::shared_ptr<Frame> f;
             {
                 std::unique_lock<std::mutex> lk(m_);
-                cv_.wait_for(lk, std::chrono::milliseconds(200), [&] { return pending_ || !running_; });
-                if (!pending_) continue;
-                frame = latest_;
-                h = { kVcamMagic, w_, h_, 0, (uint64_t)pts_ };
-                pending_ = false;
+                cv_.wait_for(lk, std::chrono::milliseconds(200), [&] { return frames_ != lastSeq || !running_; });
+                if (frames_ == lastSeq || !latest_) continue;
+                lastSeq = frames_;
+                f = latest_;          // shared pointer: no copy, no lock held while sending
             }
-            if (!SendAll(c, (const char*)&h, sizeof(h)) || !SendAll(c, (const char*)frame.data(), (int)frame.size())) return;
+            VcamFrameHeader h = { kVcamMagic, f->w, f->h, 0, (uint64_t)f->pts };
+            if (!SendAll(c, (const char*)&h, sizeof(h)) || !SendAll(c, (const char*)f->data.get(), (int)f->size)) return;
             sent_++;
         }
     }
@@ -142,13 +164,13 @@ private:
     std::thread thread_;
     std::mutex m_;
     std::condition_variable cv_;
-    std::vector<uint8_t> latest_;
+    std::shared_ptr<Frame> latest_;
+    std::vector<std::shared_ptr<Frame>> pool_;
+    std::mutex pm_;
     std::vector<uint32_t> preview_;
-    uint32_t w_ = 0, h_ = 0;
     int pw_ = 0, ph_ = 0;
-    int64_t pts_ = 0;
+    std::chrono::steady_clock::time_point lastPreview_{};
     bool pending_ = false;
-    uint64_t dropped_ = 0;
     std::atomic<uint64_t> frames_{0};
     std::atomic<uint64_t> sent_{0};
 };
