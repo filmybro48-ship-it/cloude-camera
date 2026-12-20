@@ -431,7 +431,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         for (HWND hd : ctl::g_headings) SendMessageW(hd, WM_SETFONT, (WPARAM)g_fontBold, TRUE);
         {   // dark theme: title bar + common controls
             BOOL dark = TRUE; DwmSetWindowAttribute(hwnd, 20, &dark, sizeof(dark));
-            auto theme = [](HWND c, LPARAM) -> BOOL { SetWindowTheme(c, L"DarkMode_Explorer", nullptr); return TRUE; };
+            auto theme = [](HWND c, LPARAM) -> BOOL {
+                wchar_t cls[32] = {}; GetClassNameW(c, cls, 32);
+                if (!_wcsicmp(cls, L"ComboBox")) SetWindowTheme(c, L"DarkMode_CFD", L"ComboBox");
+                else if (!_wcsicmp(cls, L"Edit")) SetWindowTheme(c, L"DarkMode_CFD", L"Edit");
+                else SetWindowTheme(c, L"DarkMode_Explorer", nullptr);
+                return TRUE; };
             SetWindowTheme(g_panel, L"DarkMode_Explorer", nullptr);
             EnumChildWindows(hwnd, theme, 0);
             EnumChildWindows(g_panel, theme, 0);

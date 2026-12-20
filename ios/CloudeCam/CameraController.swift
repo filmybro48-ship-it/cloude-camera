@@ -334,6 +334,11 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         dev.setDynamicAspectRatio(want) { [weak self] _, err in
             release()
             self?.runtimeNote = err == nil ? "" : "Crop failed: \(err!.localizedDescription)"
+            self?.sessionQueue.asyncAfter(deadline: .now() + 0.8) {
+                guard let self, err == nil else { return }
+                let d = CMVideoFormatDescriptionGetDimensions(dev.activeFormat.formatDescription)
+                self.runtimeNote = "Crop \(Self.cropNames[self.cropIndex]): sensor format \(d.width)x\(d.height), camera ratio \(dev.dynamicAspectRatio.map { "\($0)" } ?? "none"), picture \(self.lastBufW)x\(self.lastBufH)"
+            }
             self?.sessionQueue.asyncAfter(deadline: .now() + 0.5) { self?.fixCropRotation() }
         }
         DispatchQueue.global().asyncAfter(deadline: .now() + 2) { release() }   // safety net
