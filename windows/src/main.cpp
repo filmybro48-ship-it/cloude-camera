@@ -5,6 +5,8 @@
 #include <windows.h>
 #include <windowsx.h>
 #include <shellapi.h>
+#include <uxtheme.h>
+#include <dwmapi.h>
 #include <windns.h>
 #include <mfapi.h>
 #include <mfidl.h>
@@ -50,7 +52,7 @@ HWND g_panel, g_title, g_ipLabel, g_ipBtn;
 HFONT g_font, g_fontBold, g_fontTitle, g_fontMono;
 HBRUSH g_bgBrush, g_whiteBrush;
 int g_panelContentH = 0, g_panelScroll = 0;
-constexpr COLORREF kBg = RGB(243, 243, 243), kAccent = RGB(0, 103, 192), kText = RGB(32, 32, 32);
+constexpr COLORREF kBg = RGB(20, 20, 24), kPanel = RGB(30, 30, 36), kAccent = RGB(96, 165, 250), kText = RGB(228, 228, 234);
 inline int S(int v) { return (int)(v * g_sc + 0.5); }
 HWND g_phoneStatus;
 std::string g_stateJson;
@@ -339,11 +341,12 @@ LRESULT CALLBACK PanelProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_COMMAND: case WM_HSCROLL:
         return SendMessageW(g_hwnd, m, w, l);   // controls report to the main window
     case WM_ERASEBKGND: { RECT r; GetClientRect(h, &r); FillRect((HDC)w, &r, g_whiteBrush); return 1; }
+    case WM_CTLCOLOREDIT: case WM_CTLCOLORLISTBOX: { HDC dc = (HDC)w; SetBkColor(dc, RGB(44, 44, 52)); SetTextColor(dc, kText); static HBRUSH eb = CreateSolidBrush(RGB(44, 44, 52)); return (LRESULT)eb; }
     case WM_CTLCOLORSTATIC: case WM_CTLCOLORBTN: {
         HDC dc = (HDC)w;
         bool head = false;
         for (HWND hd : ctl::g_headings) if (hd == (HWND)l) head = true;
-        SetBkColor(dc, RGB(255, 255, 255));
+        SetBkColor(dc, kPanel);
         SetTextColor(dc, head ? kAccent : kText);
         return (LRESULT)g_whiteBrush;
     }
@@ -403,7 +406,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_fontTitle = mkfont(24, FW_SEMIBOLD, L"Segoe UI");
         g_fontMono = mkfont(13, FW_NORMAL, L"Consolas");
         g_bgBrush = CreateSolidBrush(kBg);
-        g_whiteBrush = CreateSolidBrush(RGB(255, 255, 255));
+        g_whiteBrush = CreateSolidBrush(kPanel);
 
         auto st = [&](const wchar_t* t) { return CreateWindowW(L"STATIC", t, WS_CHILD | WS_VISIBLE, 0, 0, 10, 10, hwnd, nullptr, inst, nullptr); };
         g_title = st(L"CloudeCam");
@@ -426,6 +429,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         SendMessageW(g_status, WM_SETFONT, (WPARAM)g_fontBold, TRUE);
         SendMessageW(g_logEdit, WM_SETFONT, (WPARAM)g_fontMono, TRUE);
         for (HWND hd : ctl::g_headings) SendMessageW(hd, WM_SETFONT, (WPARAM)g_fontBold, TRUE);
+        {   // dark theme: title bar + common controls
+            BOOL dark = TRUE; DwmSetWindowAttribute(hwnd, 20, &dark, sizeof(dark));
+            auto theme = [](HWND c, LPARAM) -> BOOL { SetWindowTheme(c, L"DarkMode_Explorer", nullptr); return TRUE; };
+            SetWindowTheme(g_panel, L"DarkMode_Explorer", nullptr);
+            EnumChildWindows(hwnd, theme, 0);
+            EnumChildWindows(g_panel, theme, 0);
+        }
         Layout(hwnd);
         SetTimer(hwnd, 1, 66, nullptr);
         return 0;
@@ -443,6 +453,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         FillRect((HDC)wp, &r, g_bgBrush);
         return 1;
     }
+    case WM_CTLCOLOREDIT: case WM_CTLCOLORLISTBOX: { HDC dc = (HDC)wp; SetBkColor(dc, RGB(44, 44, 52)); SetTextColor(dc, kText); static HBRUSH eb2 = CreateSolidBrush(RGB(44, 44, 52)); return (LRESULT)eb2; }
     case WM_CTLCOLORSTATIC: {
         HDC dc = (HDC)wp;
         SetBkColor(dc, kBg);

@@ -13,5 +13,5 @@ target_link_libraries(cloudecam_vcam PRIVATE mfplat mfuuid ws2_32 advapi32 ole32
 
 add_executable(CloudeCam WIN32 src/main.cpp src/app.manifest)
 target_include_directories(CloudeCam PRIVATE src)
-target_link_libraries(CloudeCam PRIVATE comctl32 mf mfplat mfuuid mfsensorgroup wmcodecdspuuid d3d11 dxgi
+target_link_libraries(CloudeCam PRIVATE comctl32 uxtheme dwmapi mf mfplat mfuuid mfsensorgroup wmcodecdspuuid d3d11 dxgi
                       ws2_32 ole32 shell32 user32 gdi32 advapi32 uuid dnsapi iphlpapi)

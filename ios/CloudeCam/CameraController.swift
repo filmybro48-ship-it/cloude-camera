@@ -75,7 +75,12 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     private var lowLightWanted = true, hdrWanted = false, centerStageWanted = false
     private var torchLevel: Float = 0
     /// Human-readable note about requested features the current camera/format can't do.
-    private(set) var unsupportedNote = ""
+    private var baseNote = ""
+    private var runtimeNote = ""
+    var unsupportedNote: String { [baseNote, runtimeNote].filter { !$0.isEmpty }.joined(separator: "; ") }
+    /// Cinematic Video is on: Apple forbids changing the focus mode (NSInvalidArgumentException) and drives focus itself.
+    private var cinematicOn: Bool { input?.isCinematicVideoCaptureEnabled ?? false }
+    private var lastFocusPoint = CGPoint(x: 0.5, y: 0.5)
     var hdrActive: Bool { device?.isVideoHDREnabled ?? false }
     var lowLightActive: Bool { device?.isLowLightBoostEnabled ?? false }
 
@@ -126,7 +131,7 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
                 AVCaptureDevice.isCenterStageEnabled = false
             }
             var ok = false
-            if let fmt = Self.bestFormat(dev, mode: mode, fps: fps, cinematic: cinematic, preferHDR: hdr) {
+            if let fmt = Self.bestFormat(dev, mode: mode, fps: fps, cinematic: cinematic, preferHDR: hdr, ratio: Self.ratio(for: self.cropIndex)) {
                 do {
                     try dev.lockForConfiguration()
                     dev.activeFormat = fmt
@@ -223,7 +228,12 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         return (Int(d.width), Int(d.height))
     }
 
-    static func bestFormat(_ dev: AVCaptureDevice, mode: VideoMode, fps: Int, cinematic: Bool, preferHDR: Bool = false) -> AVCaptureDevice.Format? {
+    static func ratio(for index: Int) -> AVCaptureDevice.AspectRatio {
+        let all: [AVCaptureDevice.AspectRatio] = [.ratio16x9, .ratio9x16, .ratio1x1, .ratio4x3, .ratio3x4]
+        return all[max(0, min(all.count - 1, index))]
+    }
+
+    static func bestFormat(_ dev: AVCaptureDevice, mode: VideoMode, fps: Int, cinematic: Bool, preferHDR: Bool = false, ratio: AVCaptureDevice.AspectRatio? = nil) -> AVCaptureDevice.Format? {
         let candidates = dev.formats.filter { f in
             let d = effectiveSize(f)
             return d.0 == mode.width && d.1 == mode.height && usable(f, cinematic: cinematic)
@@ -231,7 +241,12 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
                 && (!cinematic || f.isCinematicVideoCaptureSupported)
         }
         // Video HDR needs a format that supports it; otherwise widest field of view first (avoids cropped/binned variants).
-        let pool = (preferHDR && !cinematic) ? (candidates.filter { $0.isVideoHDRSupported }.isEmpty ? candidates : candidates.filter { $0.isVideoHDRSupported }) : candidates
+        // Front camera: prefer a format that can actually crop to the wanted ratio (square Center Stage formats).
+        var cands = candidates
+        if let ratio, cands.contains(where: { $0.supportedDynamicAspectRatios.contains(ratio) }) {
+            cands = cands.filter { $0.supportedDynamicAspectRatios.contains(ratio) }
+        }
+        let pool = (preferHDR && !cinematic) ? (cands.filter { $0.isVideoHDRSupported }.isEmpty ? cands : cands.filter { $0.isVideoHDRSupported }) : cands
         return pool.max { $0.videoFieldOfView < $1.videoFieldOfView }
     }
 
@@ -316,8 +331,9 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         guard (try? dev.lockForConfiguration()) != nil else { return false }
         let gate = NSLock(); var released = false
         func release() { gate.lock(); defer { gate.unlock() }; if !released { released = true; dev.unlockForConfiguration() } }
-        dev.setDynamicAspectRatio(want) { [weak self] _, _ in
+        dev.setDynamicAspectRatio(want) { [weak self] _, err in
             release()
+            self?.runtimeNote = err == nil ? "" : "Crop failed: \(err!.localizedDescription)"
             self?.sessionQueue.asyncAfter(deadline: .now() + 0.5) { self?.fixCropRotation() }
         }
         DispatchQueue.global().asyncAfter(deadline: .now() + 2) { release() }   // safety net
@@ -367,9 +383,9 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
             AVCaptureDevice.centerStageControlMode = .app
             AVCaptureDevice.isCenterStageEnabled = false
         }
-        if cropIndex != 0 && !applyCrop(dev) { notes.append("Crop \(Self.cropNames[cropIndex]) needs the Center Stage front camera (not this camera/format)") }
+        if cropIndex != 0 && !applyCrop(dev) { notes.append(cinematic ? "Crop \(Self.cropNames[cropIndex]) isn't offered for this Cinematic format - turn Cinematic off to crop" : "Crop \(Self.cropNames[cropIndex]) needs the iPhone 17-series front camera (Center Stage, square sensor)") }
         else if cropIndex == 0 { applyCrop(dev) }
-        unsupportedNote = notes.joined(separator: "; ")
+        baseNote = notes.joined(separator: "; ")
     }
 
     func setLowLightBoost(_ on: Bool) { sessionQueue.async { self.lowLightWanted = on; if let d = self.device { self.applyDeviceSettings(d, cinematic: self.input?.isCinematicVideoCaptureEnabled ?? false) } } }
@@ -385,6 +401,11 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     }
     func setLockFocus(_ on: Bool) {
         withDevice { d in
+            if self.cinematicOn {   // Cinematic: hold focus on the last tapped point instead of changing the focus mode
+                if on { d.setCinematicVideoFixedFocus(at: self.lastFocusPoint, focusMode: .strong) }
+                else { d.setCinematicVideoTrackingFocus(at: self.lastFocusPoint, focusMode: .strong) }
+                return
+            }
             if on { if d.isFocusModeSupported(.locked) { d.focusMode = .locked } }
             else if d.isFocusModeSupported(.continuousAutoFocus) { d.focusMode = .continuousAutoFocus }
         }
@@ -440,6 +461,7 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
 
     /// Tap-to-focus. In Cinematic mode this drives the rack-focus tracker; otherwise normal focus/exposure point.
     func focus(at point: CGPoint, cinematic: Bool) {
+        lastFocusPoint = point
         withDevice { d in
             if cinematic {
                 d.setCinematicVideoTrackingFocus(at: point, focusMode: .strong)
@@ -461,7 +483,11 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
             var dur = CMTime(value: 1, timescale: CMTimeScale(max(1, shutterDenominator)))
             if dur < f.minExposureDuration { dur = f.minExposureDuration }
             if dur > f.maxExposureDuration { dur = f.maxExposureDuration }
+            guard d.isExposureModeSupported(.custom) else { self.runtimeNote = "Manual exposure isn't offered by this camera/mode"; return }
             d.setExposureModeCustom(duration: dur, iso: clampedISO, completionHandler: nil)
+            self.sessionQueue.asyncAfter(deadline: .now() + 0.5) {
+                self.runtimeNote = (d.exposureMode == .custom) ? "" : "This mode ignored manual ISO/shutter (the camera keeps auto exposure)"
+            }
         }
     }
 
@@ -470,11 +496,12 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     }
 
     func setAutoFocus() {
-        withDevice { d in if d.isFocusModeSupported(.continuousAutoFocus) { d.focusMode = .continuousAutoFocus } }
+        withDevice { d in if !self.cinematicOn, d.isFocusModeSupported(.continuousAutoFocus) { d.focusMode = .continuousAutoFocus } }
     }
 
     func setManualFocus(_ position: Float) {
         withDevice { d in
+            if self.cinematicOn { self.runtimeNote = "Manual focus isn't available in Cinematic (Apple drives focus): tap the picture to rack focus, or use Lock focus"; return }
             if d.isLockingFocusWithCustomLensPositionSupported {
                 d.setFocusModeLocked(lensPosition: max(0, min(1, position)), completionHandler: nil)
             }
