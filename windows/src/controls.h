@@ -87,11 +87,12 @@ inline std::vector<Item>& Items() {
         cmb("stab", L"Stabilization", 0, nullptr, nullptr, {"Off (lowest latency)", "Low Latency", "Standard", "Cinematic", "Cinematic Extended", "Cinematic Ext. Enhanced", "Preview Optimized", "Auto"}, true);
         sld("zoom", L"Zoom", 0.5, 10, 0, "zMin", "zMax");
         sld("aperture", L"Aperture (f/)", 1.4, 16, 0, "apMin", "apMax");
-        chk("torch", L"Torch", 0);
+        sld("torchPct", L"Flash brightness %", 0, 100, 0);
         chk("lowLight", L"Low-light boost", 0);
         chk("hdr", L"Video HDR", 0);
         chk("centerStage", L"Center Stage (front)", 0);
         cmb("angle", L"Orientation", 0, nullptr, nullptr, {"Landscape", "Portrait", "Landscape flipped", "Portrait flipped"}, true);
+        cmb("aspect", L"Aspect", 0, nullptr, nullptr, {"16:9 landscape", "9:16 portrait"}, true);
         chk("mirror", L"Mirror", 0);
         // column 1: exposure + look
         sld("ev", L"Exposure comp. (EV)", -4, 4, 1);
@@ -106,6 +107,11 @@ inline std::vector<Item>& Items() {
         sld("blur", L"Background blur", 0, 50, 1);
         sld("bright", L"Brightness", -0.5, 0.5, 1);
         sld("sat", L"Saturation", 0, 2, 1);
+        sld("contrast", L"Contrast", 0.5, 1.8, 1);
+        sld("sharp", L"Sharpness", 0, 2, 1);
+        chk("lockExposure", L"Lock exposure (AE)", 1);
+        chk("lockFocus", L"Lock focus (AF)", 1);
+        chk("dim", L"Dim phone screen (save heat/battery)", 1);
         return t;
     }();
     return v;
@@ -153,7 +159,29 @@ inline void Create(HWND parent, HINSTANCE inst, int colX0, int colW, int top) {
     EnumChildWindows(parent, [](HWND c, LPARAM l) -> BOOL { SendMessageW(c, WM_SETFONT, l, TRUE); return TRUE; }, (LPARAM)f);
 }
 
-inline void SetEnabled(bool on) { for (auto& it : Items()) if (it.h) EnableWindow(it.h, on); }
+constexpr int kZoomBase = 4001;      // 4001..4005 zoom presets
+constexpr int kResetId = 4010;
+inline constexpr double kZoomPresets[5] = { 0.5, 1, 2, 3, 5 };
+inline HWND g_extra[6] = {};
+
+inline void CreateExtra(HWND parent, HINSTANCE inst, int x0, int colW, int yCol0, int yCol1) {
+    CreateWindowW(L"STATIC", L"Zoom presets", WS_CHILD | WS_VISIBLE, x0, yCol0 + 4, 90, 20, parent, nullptr, inst, nullptr);
+    const wchar_t* names[5] = { L"0.5x", L"1x", L"2x", L"3x", L"5x" };
+    for (int i = 0; i < 5; ++i)
+        g_extra[i] = CreateWindowW(L"BUTTON", names[i], WS_CHILD | WS_VISIBLE | WS_DISABLED, x0 + 92 + i * 44, yCol0, 42, 24, parent, (HMENU)(INT_PTR)(kZoomBase + i), inst, nullptr);
+    g_extra[5] = CreateWindowW(L"BUTTON", L"Reset all adjustments", WS_CHILD | WS_VISIBLE | WS_DISABLED, x0 + colW, yCol1, 200, 26, parent, (HMENU)(INT_PTR)kResetId, inst, nullptr);
+}
+
+inline void OnButton(int id) {
+    if (!g_send) return;
+    if (id >= kZoomBase && id < kZoomBase + 5) g_send(std::string("{\"cmd\":\"set\",\"key\":\"zoom\",\"value\":") + Num(kZoomPresets[id - kZoomBase]) + "}");
+    else if (id == kResetId) g_send("{\"cmd\":\"reset\"}");
+}
+
+inline void SetEnabled(bool on) {
+    for (auto& it : Items()) if (it.h) EnableWindow(it.h, on);
+    for (HWND h : g_extra) if (h) EnableWindow(h, on);
+}
 
 inline void Update(const std::string& j) {
     for (auto& it : Items()) {

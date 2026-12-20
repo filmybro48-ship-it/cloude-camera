@@ -9,6 +9,8 @@ final class TransportServer {
     var onConnect: (() -> Void)?
     var onDisconnect: (() -> Void)?
     var onControl: ((Data) -> Void)?
+    /// Max queued bytes before droppable (P) frames are discarded; scaled to the bitrate by the engine.
+    var sendBudgetBytes = 400_000
 
     private let queue = DispatchQueue(label: "cloudecam.net")
     private var connection: NWConnection?
@@ -144,7 +146,7 @@ final class TransportServer {
     func send(_ packet: Data, droppable: Bool) -> Bool {
         stateLock.lock()
         guard let c = connection else { stateLock.unlock(); return false }
-        if droppable && pendingBytes > 400_000 { stateLock.unlock(); return false }
+        if droppable && pendingBytes > sendBudgetBytes { stateLock.unlock(); return false }
         pendingBytes += packet.count
         stateLock.unlock()
         let n = packet.count

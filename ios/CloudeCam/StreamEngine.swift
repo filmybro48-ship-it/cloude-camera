@@ -37,10 +37,14 @@ final class StreamEngine: ObservableObject {
     @Published var stabilization = 0 { didSet { camera.setStabilization(Self.stabModes[max(0, min(Self.stabModes.count - 1, stabilization))].1) } }
     @Published var zoomRange: ClosedRange<Double> = 1...10
     @Published var lowLightBoost = true { didSet { camera.setLowLightBoost(lowLightBoost) } }
-    @Published var videoHDR = false { didSet { camera.setVideoHDR(videoHDR) } }
+    @Published var videoHDR = false { didSet { camera.setVideoHDR(videoHDR); if videoHDR != oldValue { reconfigure() } } }
     @Published var centerStage = false { didSet { camera.setCenterStage(centerStage) } }
     @Published var zoom = 1.0 { didSet { camera.setZoom(CGFloat(zoom)) } }
-    @Published var torch = false { didSet { camera.setTorch(torch) } }
+    /// Flash/torch brightness 0...100 %
+    @Published var torchPct = 0.0 { didSet { camera.setTorchLevel(Float(torchPct / 100)) } }
+    @Published var lockExposure = false { didSet { applyExposure() } }
+    @Published var lockFocus = false { didSet { applyFocus() } }
+    @Published var dimScreen = false { didSet { setDim(dimScreen) } }
     @Published var exposureBias = 0.0 { didSet { camera.setExposureBias(Float(exposureBias)) } }
     @Published var manualExposure = false { didSet { applyExposure() } }
     @Published var iso = 200.0 { didSet { applyExposure() } }
@@ -57,6 +61,8 @@ final class StreamEngine: ObservableObject {
     @Published var lutIntensity = 1.0 { didSet { effects.update { $0.lutIntensity = self.lutIntensity } } }
     @Published var brightness = 0.0 { didSet { effects.update { $0.brightness = self.brightness } } }
     @Published var saturation = 1.0 { didSet { effects.update { $0.saturation = self.saturation } } }
+    @Published var contrast = 1.0 { didSet { effects.update { $0.contrast = self.contrast } } }
+    @Published var sharpness = 0.0 { didSet { effects.update { $0.sharpness = self.sharpness } } }
 
     let camera = CameraController()
     private let encoder = VideoEncoder()
@@ -66,6 +72,7 @@ final class StreamEngine: ObservableObject {
     private var suppress = false
     private var bag = Set<AnyCancellable>()
     private var statePending = false
+    private var lastKeyRequest = 0.0
     private let countLock = NSLock()
     private var capCount = 0, encCount = 0
     private var encW = 0, encH = 0
@@ -80,7 +87,12 @@ final class StreamEngine: ObservableObject {
             guard let self else { return }
             self.countLock.lock(); self.encCount += 1; self.countLock.unlock()
             let pkt = makeVideoPacket(annexB: data, isKey: isKey, ptsUs: pts)
-            if !self.server.send(pkt, droppable: !isKey) { self.encoder.requestKeyFrame() }
+            if !self.server.send(pkt, droppable: !isKey) {
+                // A dropped P-frame breaks the chain: ask for a key frame, but at most once a second
+                // (asking for one on every drop floods the link with big frames and cuts the frame rate).
+                let now = CACurrentMediaTime()
+                if now - self.lastKeyRequest > 1 { self.lastKeyRequest = now; self.encoder.requestKeyFrame() }
+            }
         }
         camera.onFrame = { [weak self] pb, pts in
             guard let self, self.server.isConnected else { return }
@@ -124,6 +136,7 @@ final class StreamEngine: ObservableObject {
                     case "set": if let k = obj["key"] as? String, let v = obj["value"] { self?.applyRemote(k, v) }
                     case "focus": if let x = obj["x"] as? Double, let y = obj["y"] as? Double { self?.tapFocus(CGPoint(x: x, y: y)) }
                     case "state": self?.sendState()
+                    case "reset": self?.resetDefaults()
                     default: break
                     }
                 }
@@ -144,6 +157,7 @@ final class StreamEngine: ObservableObject {
             self.capFps = c; self.encFps = e
             self.sendState()
         }
+        UIApplication.shared.isIdleTimerDisabled = true   // keep the phone awake while streaming
         camera.requestAccess { [weak self] ok in
             guard let self else { return }
             if ok {
@@ -190,7 +204,7 @@ final class StreamEngine: ObservableObject {
         guard started, !suppress else { return }
         camera.setStabilization(Self.stabModes[stabilization].1)
         camera.setRotation(CGFloat(orientation * 90))
-        camera.configure(lens: lens, cinematic: cinematic, mode: mode, fps: fps,
+        camera.configure(lens: lens, cinematic: cinematic, mode: mode, fps: fps, hdr: videoHDR,
                          mirrored: mirrored) { [weak self] r in
             guard let self else { return }
             self.cinematicActive = r.cinematicActive
@@ -205,6 +219,8 @@ final class StreamEngine: ObservableObject {
             if !r.ok { self.status = "\(self.lens.rawValue) can't do \(self.mode.label)@\(self.fps)"; return }
             self.reconfigureEncoder()
             self.camera.setZoom(CGFloat(self.zoom))
+            self.camera.setExposureBias(Float(self.exposureBias))
+            self.applyExposure(); self.applyFocus(); self.applyWB()
             self.zoomRange = self.camera.zoomRange
         }
     }
@@ -218,6 +234,7 @@ final class StreamEngine: ObservableObject {
         effectiveBitrateMbps = autoBitrate ? auto : bitrateMbps
         encoder.configure(codec: codec, width: sw, height: sh, fps: fps,
                           bitrate: Int(effectiveBitrateMbps * 1_000_000))
+        server.sendBudgetBytes = max(400_000, Int(effectiveBitrateMbps * 1_000_000 / 8 * 0.4))   // ~400 ms of data
         sendHello()
     }
 
@@ -233,10 +250,28 @@ final class StreamEngine: ObservableObject {
 
     private func applyExposure() {
         if manualExposure { camera.setManualExposure(iso: Float(iso), shutterDenominator: shutterDenominator) }
+        else if lockExposure { camera.setLockExposure(true) }
         else { camera.setAutoExposure() }
     }
     private func applyFocus() {
-        if manualFocus { camera.setManualFocus(Float(focusPosition)) } else { camera.setAutoFocus() }
+        if manualFocus { camera.setManualFocus(Float(focusPosition)) }
+        else if lockFocus { camera.setLockFocus(true) }
+        else { camera.setAutoFocus() }
+    }
+
+    private var savedBrightness: CGFloat = 0.5
+    private func setDim(_ on: Bool) {
+        if on { savedBrightness = UIScreen.main.brightness; UIScreen.main.brightness = 0 }
+        else { UIScreen.main.brightness = savedBrightness }
+    }
+
+    /// Back to a clean, low-latency baseline (keeps lens/resolution/codec).
+    func resetDefaults() {
+        zoom = 1; exposureBias = 0; manualExposure = false; manualFocus = false; manualWB = false
+        lockExposure = false; lockFocus = false; torchPct = 0
+        background = .none; brightness = 0; saturation = 1; contrast = 1; sharpness = 0; lutIntensity = 1
+        stabilization = 0; lowLightBoost = true; videoHDR = false; centerStage = false
+        orientation = 0; mirrored = false; dimScreen = false
     }
     private func applyWB() {
         if manualWB { camera.setManualWhiteBalance(kelvin: Float(kelvin)) } else { camera.setAutoWhiteBalance() }
@@ -290,7 +325,13 @@ final class StreamEngine: ObservableObject {
         case "hdr": videoHDR = b
         case "centerStage": centerStage = b
         case "zoom": if let n { zoom = n }
-        case "torch": torch = b
+        case "torchPct": if let n { torchPct = max(0, min(100, n)) }
+        case "lockExposure": lockExposure = b
+        case "lockFocus": lockFocus = b
+        case "dim": dimScreen = b
+        case "contrast": if let n { contrast = n }
+        case "sharp": if let n { sharpness = n }
+        case "aspect": if let n { orientation = (n != 0) ? (orientation >= 2 ? 3 : 1) : (orientation >= 2 ? 2 : 0) }
         case "ev": if let n { exposureBias = n }
         case "manualExp": manualExposure = b
         case "iso": if let n { iso = n }
@@ -320,13 +361,13 @@ final class StreamEngine: ObservableObject {
             "fps": fps, "fpsOptions": fpsOptions,
             "codec": codec.rawValue, "autoBitrate": autoBitrate, "bitrate": bitrateMbps, "effBitrate": effectiveBitrateMbps,
             "stab": stabilization, "stabActive": camera.activeStabName, "zMin": zoomRange.lowerBound, "zMax": zoomRange.upperBound, "lowLight": lowLightBoost, "hdr": videoHDR, "centerStage": centerStage,
-            "zoom": zoom, "torch": torch, "ev": exposureBias,
+            "zoom": zoom, "torchPct": torchPct, "lockExposure": lockExposure, "lockFocus": lockFocus, "dim": dimScreen, "contrast": contrast, "sharp": sharpness, "aspect": (orientation % 2), "ev": exposureBias,
             "manualExp": manualExposure, "iso": iso, "shutter": shutterDenominator,
             "manualFocus": manualFocus, "focus": focusPosition, "manualWB": manualWB, "kelvin": kelvin,
             "aperture": aperture, "apMin": apertureRange.lowerBound, "apMax": apertureRange.upperBound,
             "angle": orientation, "capFps": capFps, "encFps": encFps, "encW": encW, "encH": encH, "mirror": mirrored,
             "bg": background.rawValue, "blur": blurRadius, "bright": brightness, "sat": saturation,
-            "status": status,
+            "status": status, "note": camera.unsupportedNote, "hdrActive": camera.hdrActive, "lowLightActive": camera.lowLightActive,
         ]
         guard let data = try? JSONSerialization.data(withJSONObject: d) else { return }
         server.send(makePacket(type: .state, payload: data), droppable: false)

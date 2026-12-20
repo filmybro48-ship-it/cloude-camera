@@ -70,6 +70,12 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     private var baseZoom: CGFloat = 1
     private(set) var activeStabName = "-"
     private var rotation: CGFloat = 0
+    private var lowLightWanted = true, hdrWanted = false, centerStageWanted = false
+    private var torchLevel: Float = 0
+    /// Human-readable note about requested features the current camera/format can't do.
+    private(set) var unsupportedNote = ""
+    var hdrActive: Bool { device?.isVideoHDREnabled ?? false }
+    var lowLightActive: Bool { device?.isLowLightBoostEnabled ?? false }
 
     func requestAccess(_ done: @escaping (Bool) -> Void) {
         AVCaptureDevice.requestAccess(for: .video) { ok in DispatchQueue.main.async { done(ok) } }
@@ -83,7 +89,7 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         var diag = ""
     }
 
-    func configure(lens: Lens, cinematic: Bool, mode: VideoMode, fps: Int,
+    func configure(lens: Lens, cinematic: Bool, mode: VideoMode, fps: Int, hdr: Bool,
                    mirrored: Bool, completion: @escaping (Result) -> Void) {
         sessionQueue.async {
             func finish(_ r: Result) { DispatchQueue.main.async { completion(r) } }
@@ -118,7 +124,7 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
                 AVCaptureDevice.isCenterStageEnabled = false
             }
             var ok = false
-            if let fmt = Self.bestFormat(dev, mode: mode, fps: fps, cinematic: cinematic) {
+            if let fmt = Self.bestFormat(dev, mode: mode, fps: fps, cinematic: cinematic, preferHDR: hdr) {
                 do {
                     try dev.lockForConfiguration()
                     dev.activeFormat = fmt
@@ -169,6 +175,8 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
             if (try? dev.lockForConfiguration()) != nil { dev.videoZoomFactor = self.baseZoom; dev.unlockForConfiguration() }
             self.refreshStabName()
             if !self.session.isRunning { self.session.startRunning() }
+            self.applyOrientation(dev)
+            self.applyDeviceSettings(dev, cinematic: cinematic)
             self.installHardwareControlsIfNeeded()
 
             var range: ClosedRange<Float>?
@@ -214,15 +222,16 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         return (Int(d.width), Int(d.height))
     }
 
-    static func bestFormat(_ dev: AVCaptureDevice, mode: VideoMode, fps: Int, cinematic: Bool) -> AVCaptureDevice.Format? {
+    static func bestFormat(_ dev: AVCaptureDevice, mode: VideoMode, fps: Int, cinematic: Bool, preferHDR: Bool = false) -> AVCaptureDevice.Format? {
         let candidates = dev.formats.filter { f in
             let d = effectiveSize(f)
             return d.0 == mode.width && d.1 == mode.height && usable(f, cinematic: cinematic)
                 && f.videoSupportedFrameRateRanges.contains { $0.maxFrameRate >= Double(fps) }
                 && (!cinematic || f.isCinematicVideoCaptureSupported)
         }
-        // Widest field of view first (avoids cropped/binned variants).
-        return candidates.max { $0.videoFieldOfView < $1.videoFieldOfView }
+        // Video HDR needs a format that supports it; otherwise widest field of view first (avoids cropped/binned variants).
+        let pool = (preferHDR && !cinematic) ? (candidates.filter { $0.isVideoHDRSupported }.isEmpty ? candidates : candidates.filter { $0.isVideoHDRSupported }) : candidates
+        return pool.max { $0.videoFieldOfView < $1.videoFieldOfView }
     }
 
     /// Everything this device actually reports, so the UI never offers a mode the sensor can't do.
@@ -239,7 +248,7 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         }
         return best.keys.sorted { $0.height < $1.height }.map { m in
             let maxFps = best[m] ?? 30
-            let opts = [24, 30, 60, 120].filter { Double($0) <= maxFps + 0.5 }
+            let opts = [24, 25, 30, 60, 100, 120].filter { Double($0) <= maxFps + 0.5 }
             return ModeOption(mode: m, fps: opts.isEmpty ? [30] : opts)
         }
     }
@@ -270,30 +279,73 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         }
     }
 
-    /// Portrait/landscape without turning the phone: rotates the output buffers (0, 90, 180, 270).
+    /// Portrait/landscape without turning the phone. Square-sensor cameras (iPhone 17 front) crop natively to 9:16 / 16:9;
+    /// every other camera rotates the output buffers (0, 90, 180, 270).
     func setRotation(_ angle: CGFloat) {
         sessionQueue.async {
             self.rotation = angle
-            if let conn = self.output.connection(with: .video), conn.isVideoRotationAngleSupported(angle) { conn.videoRotationAngle = angle }
+            if let d = self.device { self.applyOrientation(d) }
         }
     }
 
-    func setLowLightBoost(_ on: Bool) {
-        withDevice { d in if d.isLowLightBoostSupported { d.automaticallyEnablesLowLightBoostWhenAvailable = on } }
-    }
-
-    func setVideoHDR(_ on: Bool) {
-        withDevice { d in
-            guard d.activeFormat.isVideoHDRSupported else { return }
-            d.automaticallyAdjustsVideoHDREnabled = false
-            d.isVideoHDREnabled = on
+    private func applyOrientation(_ dev: AVCaptureDevice) {
+        let portrait = rotation == 90 || rotation == 270
+        var connAngle = rotation
+        let f = dev.activeFormat
+        if f.supportedDynamicAspectRatios.contains(.ratio9x16) && f.supportedDynamicAspectRatios.contains(.ratio16x9) {
+            if (try? dev.lockForConfiguration()) != nil {
+                dev.setDynamicAspectRatio(portrait ? .ratio9x16 : .ratio16x9, completionHandler: nil)
+                dev.unlockForConfiguration()
+            }
+            connAngle = (rotation == 180 || rotation == 270) ? 180 : 0
         }
+        if let conn = output.connection(with: .video), conn.isVideoRotationAngleSupported(connAngle) { conn.videoRotationAngle = connAngle }
     }
 
+    /// Re-applies Low-light boost / Video HDR / Center Stage / torch after every (re)configuration and records what's unsupported.
+    private func applyDeviceSettings(_ dev: AVCaptureDevice, cinematic: Bool) {
+        var notes: [String] = []
+        if (try? dev.lockForConfiguration()) != nil {
+            if dev.isLowLightBoostSupported { dev.automaticallyEnablesLowLightBoostWhenAvailable = lowLightWanted }
+            else if lowLightWanted { notes.append("Low-light boost isn't offered by this camera/mode (needs ~30 fps or less)") }
+            if dev.activeFormat.isVideoHDRSupported {
+                dev.automaticallyAdjustsVideoHDREnabled = false
+                dev.isVideoHDREnabled = hdrWanted
+            } else if hdrWanted { notes.append("Video HDR isn't offered at this resolution/fps (try 4K30 or 1080p30)") }
+            if dev.hasTorch && dev.isTorchAvailable {
+                if torchLevel <= 0 { dev.torchMode = .off }
+                else { try? dev.setTorchModeOn(level: min(max(torchLevel, 0.01), AVCaptureDevice.maxAvailableTorchLevel)) }
+            }
+            dev.unlockForConfiguration()
+        }
+        if centerStageWanted {
+            if dev.activeFormat.isCenterStageSupported && !cinematic {
+                AVCaptureDevice.centerStageControlMode = .app
+                AVCaptureDevice.isCenterStageEnabled = true
+            } else { notes.append("Center Stage isn't offered by this camera/mode") }
+        } else if dev.activeFormat.isCenterStageSupported && AVCaptureDevice.isCenterStageEnabled {
+            AVCaptureDevice.centerStageControlMode = .app
+            AVCaptureDevice.isCenterStageEnabled = false
+        }
+        unsupportedNote = notes.joined(separator: "; ")
+    }
+
+    func setLowLightBoost(_ on: Bool) { sessionQueue.async { self.lowLightWanted = on; if let d = self.device { self.applyDeviceSettings(d, cinematic: self.input?.isCinematicVideoCaptureEnabled ?? false) } } }
+    func setVideoHDR(_ on: Bool) { sessionQueue.async { self.hdrWanted = on; if let d = self.device { self.applyDeviceSettings(d, cinematic: self.input?.isCinematicVideoCaptureEnabled ?? false) } } }
     /// Front camera Center Stage (auto-framing), controlled by the app.
-    func setCenterStage(_ on: Bool) {
-        AVCaptureDevice.centerStageControlMode = .cooperative
-        AVCaptureDevice.isCenterStageEnabled = on
+    func setCenterStage(_ on: Bool) { sessionQueue.async { self.centerStageWanted = on; if let d = self.device { self.applyDeviceSettings(d, cinematic: self.input?.isCinematicVideoCaptureEnabled ?? false) } } }
+
+    func setLockExposure(_ on: Bool) {
+        withDevice { d in
+            if on { if d.isExposureModeSupported(.locked) { d.exposureMode = .locked } }
+            else if d.isExposureModeSupported(.continuousAutoExposure) { d.exposureMode = .continuousAutoExposure }
+        }
+    }
+    func setLockFocus(_ on: Bool) {
+        withDevice { d in
+            if on { if d.isFocusModeSupported(.locked) { d.focusMode = .locked } }
+            else if d.isFocusModeSupported(.continuousAutoFocus) { d.focusMode = .continuousAutoFocus }
+        }
     }
 
     // MARK: manual controls
@@ -322,8 +374,17 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         return lo...max(lo + 0.1, hi)
     }
 
-    func setTorch(_ on: Bool) {
-        withDevice { d in if d.hasTorch { d.torchMode = on ? .on : .off } }
+    /// Flash/torch brightness, 0...1 (0 = off).
+    func setTorchLevel(_ level: Float) {
+        sessionQueue.async {
+            self.torchLevel = level
+            guard let d = self.device, d.hasTorch, d.isTorchAvailable else { return }
+            if (try? d.lockForConfiguration()) != nil {
+                if level <= 0 { d.torchMode = .off }
+                else { try? d.setTorchModeOn(level: min(max(level, 0.01), AVCaptureDevice.maxAvailableTorchLevel)) }
+                d.unlockForConfiguration()
+            }
+        }
     }
 
     /// Cinematic "f-number" (simulated aperture): smaller = stronger bokeh.

@@ -310,15 +310,16 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_CREATE:
         g_status = CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE, 10, 8, 640, 22, hwnd, nullptr, nullptr, nullptr);
         g_stats = CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE, 10, 398, 640, 20, hwnd, nullptr, nullptr, nullptr);
-        g_phoneStatus = CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE, 10, 420, 640, 38, hwnd, nullptr, nullptr, nullptr);
-        CreateWindowW(L"STATIC", L"Manual IP (only if auto fails)", WS_CHILD | WS_VISIBLE, 10, 466, 190, 22, hwnd, nullptr, nullptr, nullptr);
-        g_ipEdit = CreateWindowW(L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER, 205, 464, 140, 24, hwnd, nullptr, nullptr, nullptr);
-        CreateWindowW(L"BUTTON", L"Connect Wi-Fi", WS_CHILD | WS_VISIBLE, 355, 464, 110, 24, hwnd, (HMENU)ID_CONNECT, nullptr, nullptr);
+        g_phoneStatus = CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE, 10, 420, 640, 54, hwnd, nullptr, nullptr, nullptr);
+        CreateWindowW(L"STATIC", L"Manual IP (only if auto fails)", WS_CHILD | WS_VISIBLE, 10, 480, 190, 22, hwnd, nullptr, nullptr, nullptr);
+        g_ipEdit = CreateWindowW(L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER, 205, 478, 140, 24, hwnd, nullptr, nullptr, nullptr);
+        CreateWindowW(L"BUTTON", L"Connect Wi-Fi", WS_CHILD | WS_VISIBLE, 355, 478, 110, 24, hwnd, (HMENU)ID_CONNECT, nullptr, nullptr);
         g_logEdit = CreateWindowW(L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
-                                  10, 494, 640, 240, hwnd, nullptr, nullptr, nullptr);
+                                  10, 508, 640, 226, hwnd, nullptr, nullptr, nullptr);
         ctl::g_send = [](const std::string& j) { SendToPhone(j); };
         CreateWindowW(L"STATIC", L"iPHONE CONTROLS (mirrors the phone app)", WS_CHILD | WS_VISIBLE, 670, 8, 400, 20, hwnd, nullptr, nullptr, nullptr);
         ctl::Create(hwnd, GetModuleHandleW(nullptr), 670, 320, 34);
+        ctl::CreateExtra(hwnd, GetModuleHandleW(nullptr), 670, 320, 34 + 17 * 28, 34 + 17 * 28);
         EnumChildWindows(hwnd, [](HWND c, LPARAM l) -> BOOL { SendMessageW(c, WM_SETFONT, l, TRUE); return TRUE; }, (LPARAM)GetStockObject(DEFAULT_GUI_FONT));
         SetTimer(hwnd, 1, 66, nullptr);
         return 0;
@@ -328,7 +329,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             std::wstring w(buf);
             { std::lock_guard<std::mutex> lk(g_mutex); g_wifiHost.assign(w.begin(), w.end()); }
             g_wifiRequested = !w.empty();
-        } else if (LOWORD(wp) >= ctl::kBaseId) {
+        } else if (LOWORD(wp) >= ctl::kZoomBase && LOWORD(wp) <= ctl::kResetId) {
+            ctl::OnButton(LOWORD(wp));
+        } else if (LOWORD(wp) >= ctl::kBaseId && LOWORD(wp) < ctl::kZoomBase) {
             ctl::OnCommand(LOWORD(wp), HIWORD(wp));
         }
         return 0;
@@ -352,6 +355,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         std::string cf = ctl::Raw(j, "capFps"), ef = ctl::Raw(j, "encFps"), ew = ctl::Raw(j, "encW"), eh = ctl::Raw(j, "encH");
         std::string pf = "  |  phone capture " + cf + " / encode " + ef + " fps, stream " + ew + "x" + eh;
         w += std::wstring(pf.begin(), pf.end());
+        std::string ha = ctl::Raw(j, "hdrActive"), la = ctl::Raw(j, "lowLightActive"), nt = ctl::Raw(j, "note");
+        std::string ex = "  |  HDR " + std::string(ha == "true" ? "on" : "off") + ", low-light boost " + (la == "true" ? "active" : "idle");
+        if (!nt.empty()) ex += "  |  NOTE: " + nt;
+        w += std::wstring(ex.begin(), ex.end());
         SetWindowTextW(g_phoneStatus, (L"Phone: " + w).c_str());
         return 0;
     }

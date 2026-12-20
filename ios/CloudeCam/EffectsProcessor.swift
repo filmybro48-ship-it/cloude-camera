@@ -20,6 +20,8 @@ struct EffectSettings {
     var lutIntensity: Double = 1.0
     var brightness: Double = 0
     var saturation: Double = 1
+    var contrast: Double = 1
+    var sharpness: Double = 0
 }
 
 struct LUTData {
@@ -64,7 +66,7 @@ final class EffectsProcessor {
     /// Returns the input buffer untouched when no effect is active.
     func process(_ input: CVPixelBuffer, fps: Int) -> CVPixelBuffer {
         let s = snapshot()
-        let needsGrade = s.lut != nil || s.brightness != 0 || s.saturation != 1
+        let needsGrade = s.lut != nil || s.brightness != 0 || s.saturation != 1 || s.contrast != 1 || s.sharpness != 0
         if s.background == .none && !needsGrade { return input }
 
         var image = CIImage(cvPixelBuffer: input)
@@ -91,12 +93,19 @@ final class EffectsProcessor {
                 image = s.lutIntensity >= 0.99 ? graded : blend(image, graded, amount: s.lutIntensity)
             }
         }
-        if s.brightness != 0 || s.saturation != 1 {
+        if s.brightness != 0 || s.saturation != 1 || s.contrast != 1 {
             let c = CIFilter.colorControls()
             c.inputImage = image
             c.brightness = Float(s.brightness)
             c.saturation = Float(s.saturation)
+            c.contrast = Float(s.contrast)
             image = c.outputImage ?? image
+        }
+        if s.sharpness > 0 {
+            let sh = CIFilter.sharpenLuminance()
+            sh.inputImage = image
+            sh.sharpness = Float(s.sharpness)
+            image = sh.outputImage ?? image
         }
 
         guard let dst = makeBuffer(width: CVPixelBufferGetWidth(input), height: CVPixelBufferGetHeight(input)) else { return input }

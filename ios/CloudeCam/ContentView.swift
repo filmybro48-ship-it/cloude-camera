@@ -42,6 +42,12 @@ struct ContentView: View {
             .padding(10)
             .background(.ultraThinMaterial)
         }
+        .overlay {
+            if e.dimScreen {
+                Color.black.ignoresSafeArea().onTapGesture { e.dimScreen = false }
+                    .overlay(Text("Streaming - tap to wake").foregroundStyle(.gray))
+            }
+        }
         .fileImporter(isPresented: $showLUTPicker, allowedContentTypes: [.data, .plainText]) { result in
             if case .success(let url) = result { e.importLUT(from: url) }
         }
@@ -83,7 +89,7 @@ struct ContentView: View {
                 }.pickerStyle(.segmented)
 
                 Toggle("Auto bitrate (\(Int(e.effectiveBitrateMbps)) Mbps)", isOn: $e.autoBitrate)
-                if !e.autoBitrate { slider("Bitrate \(Int(e.bitrateMbps)) Mbps", $e.bitrateMbps, 4...120) }
+                if !e.autoBitrate { slider("Bitrate \(Int(e.bitrateMbps)) Mbps", $e.bitrateMbps, 4...200) }
 
                 Toggle("Cinematic video (iOS 26)", isOn: $e.cinematic)
                 if e.cinematicActive {
@@ -97,15 +103,27 @@ struct ContentView: View {
                 HStack {
                     Toggle("Low light", isOn: $e.lowLightBoost)
                     Toggle("HDR", isOn: $e.videoHDR)
-                    if e.lens == .front { Toggle("Center Stage", isOn: $e.centerStage) }
+                    Toggle("Center Stage", isOn: $e.centerStage)
                 }.font(.footnote)
                 slider("Zoom \(String(format: "%.1f", e.zoom))x", $e.zoom, e.zoomRange)
-                slider("Exposure \(String(format: "%+.1f", e.exposureBias)) EV", $e.exposureBias, -3...3)
                 HStack {
-                    Toggle("Torch", isOn: $e.torch)
-                    Picker("View", selection: $e.orientation) { Text("Landscape").tag(0); Text("Portrait").tag(1); Text("Land. flip").tag(2); Text("Port. flip").tag(3) }.pickerStyle(.menu)
+                    ForEach([0.5, 1.0, 2.0, 3.0, 5.0], id: \.self) { z in
+                        Button(z < 1 ? "0.5x" : "\(Int(z))x") { e.zoom = max(e.zoomRange.lowerBound, min(z, e.zoomRange.upperBound)) }
+                            .buttonStyle(.bordered).font(.footnote)
+                    }
+                }
+                slider("Exposure \(String(format: "%+.1f", e.exposureBias)) EV", $e.exposureBias, -3...3)
+                slider("Flash \(Int(e.torchPct))%", $e.torchPct, 0...100)
+                HStack {
+                    Picker("View", selection: $e.orientation) { Text("16:9").tag(0); Text("9:16").tag(1); Text("16:9 flip").tag(2); Text("9:16 flip").tag(3) }.pickerStyle(.menu)
                     Toggle("Mirror", isOn: $e.mirrored)
                 }.font(.footnote)
+                HStack {
+                    Toggle("Lock AE", isOn: $e.lockExposure)
+                    Toggle("Lock AF", isOn: $e.lockFocus)
+                    Toggle("Dim screen", isOn: $e.dimScreen)
+                }.font(.footnote)
+                if !e.camera.unsupportedNote.isEmpty { Text(e.camera.unsupportedNote).font(.caption2).foregroundStyle(.orange) }
 
                 Divider()
                 Toggle("Manual exposure", isOn: $e.manualExposure)
@@ -135,6 +153,9 @@ struct ContentView: View {
                 if e.lutName != nil { slider("LUT intensity", $e.lutIntensity, 0...1) }
                 slider("Brightness", $e.brightness, -0.5...0.5)
                 slider("Saturation", $e.saturation, 0...2)
+                slider("Contrast", $e.contrast, 0.5...1.8)
+                slider("Sharpness", $e.sharpness, 0...2)
+                Button("Reset all adjustments") { e.resetDefaults() }.font(.footnote)
             }
         }
         .frame(maxHeight: 300)
