@@ -12,14 +12,20 @@ final class TransportServer {
     /// Max queued bytes before droppable (P) frames are discarded; scaled to the bitrate by the engine.
     var sendBudgetBytes = 400_000
 
+    private final class Client {
+        let conn: NWConnection
+        var pending = 0         // queued bytes, guarded by stateLock
+        var spoke = false       // has sent a command, guarded by stateLock
+        init(_ conn: NWConnection) { self.conn = conn }
+    }
+
     private let queue = DispatchQueue(label: "cloudecam.net")
-    private var connection: NWConnection?
     // Guarded by stateLock (NOT queue.sync: the NWConnection state handler runs on `queue`,
     // and the engine calls send() from inside onConnect -> queue.sync there is a deadlock/crash).
     private let stateLock = NSLock()
-    private var pendingBytes = 0
+    private var active: Client?
 
-    var isConnected: Bool { stateLock.lock(); defer { stateLock.unlock() }; return connection != nil }
+    var isConnected: Bool { stateLock.lock(); defer { stateLock.unlock() }; return active != nil }
 
     private var plainListener: NWListener?
     private var bonjourListener: NWListener?
@@ -76,67 +82,76 @@ final class TransportServer {
     }
 
     func stop() {
-        stateLock.lock(); let c = connection; connection = nil; stateLock.unlock()
-        c?.cancel()
+        stateLock.lock(); let c = active; active = nil; stateLock.unlock()
+        c?.conn.cancel()
         started = false
         monitor?.cancel(); monitor = nil
         plainListener?.cancel(); plainListener = nil
         bonjourListener?.cancel(); bonjourListener = nil
     }
 
+    /// A new connection only replaces the current one once it sends a command (the PC apps do that at once).
+    /// A Wi-Fi scan from another computer just connects and closes, and must not steal the stream.
     private func accept(_ c: NWConnection) {
-        stateLock.lock()
-        let old = connection
-        connection = c
-        pendingBytes = 0
-        stateLock.unlock()
-        old?.cancel()
-        c.stateUpdateHandler = { [weak self, weak c] state in
-            guard let self, let c else { return }
+        let client = Client(c)
+        c.stateUpdateHandler = { [weak self] state in
             switch state {
-            case .ready:
-                self.onConnect?()
-                self.receiveHeader(c)
-            case .failed, .cancelled:
-                self.drop(c)
+            case .ready: self?.receiveHeader(client)
+            case .failed: self?.drop(client)
+            case .cancelled:
+                self?.drop(client)
+                client.conn.stateUpdateHandler = nil
             default: break
             }
         }
         c.start(queue: queue)
-    }
-
-    private func drop(_ c: NWConnection) {
-        stateLock.lock()
-        let isCurrent = connection === c
-        if isCurrent { connection = nil }
-        stateLock.unlock()
-        guard isCurrent else { return }
-        c.cancel()
-        onDisconnect?()
-    }
-
-    private func receiveHeader(_ c: NWConnection) {
-        c.receive(minimumIncompleteLength: 8, maximumLength: 8) { [weak self] data, _, complete, error in
+        queue.asyncAfter(deadline: .now() + 10) { [weak self] in
             guard let self else { return }
-            guard let data, data.count == 8, error == nil else {
-                if error != nil || complete { self.drop(c) }
-                return
-            }
+            self.stateLock.lock(); let silent = !client.spoke; self.stateLock.unlock()
+            if silent { client.conn.cancel() }
+        }
+    }
+
+    private func promote(_ client: Client) {
+        stateLock.lock()
+        let firstWords = !client.spoke
+        client.spoke = true
+        let old = active
+        if firstWords { active = client }
+        stateLock.unlock()
+        guard firstWords else { return }
+        old?.conn.cancel()
+        onConnect?()
+    }
+
+    private func drop(_ client: Client) {
+        stateLock.lock()
+        let wasActive = active === client
+        if wasActive { active = nil }
+        stateLock.unlock()
+        client.conn.cancel()
+        if wasActive { onDisconnect?() }
+    }
+
+    private func receiveHeader(_ client: Client) {
+        client.conn.receive(minimumIncompleteLength: 8, maximumLength: 8) { [weak self] data, _, complete, error in
+            guard let self else { return }
+            guard let data, data.count == 8, error == nil else { self.drop(client); return }
             let bytes = [UInt8](data)
             let type = bytes[0]
-            let len = Int(UInt32(bytes[4]) | UInt32(bytes[5]) << 8 | UInt32(bytes[6]) << 16 | UInt32(bytes[7]) << 24)
-            if len == 0 || len > 1_000_000 {
-                if len > 1_000_000 { self.drop(c); return }
-                self.receiveHeader(c)
-                return
-            }
-            c.receive(minimumIncompleteLength: len, maximumLength: len) { [weak self] payload, _, complete, error in
+            let len = Int(bytes[4]) | Int(bytes[5]) << 8 | Int(bytes[6]) << 16 | Int(bytes[7]) << 24
+            if len > 1_000_000 || complete { self.drop(client); return }
+            if len == 0 { self.receiveHeader(client); return }
+            client.conn.receive(minimumIncompleteLength: len, maximumLength: len) { [weak self] payload, _, complete, error in
                 guard let self else { return }
-                if let payload, payload.count == len, type == PacketType.control.rawValue {
-                    self.onControl?(payload)
+                guard let payload, payload.count == len else { self.drop(client); return }
+                if type == PacketType.control.rawValue {
+                    self.promote(client)
+                    self.stateLock.lock(); let current = self.active === client; self.stateLock.unlock()
+                    if current { self.onControl?(payload) }
                 }
-                if error != nil || complete { self.drop(c); return }
-                self.receiveHeader(c)
+                if error != nil || complete { self.drop(client); return }
+                self.receiveHeader(client)
             }
         }
     }
@@ -144,15 +159,14 @@ final class TransportServer {
     /// Returns false if the packet was dropped (no connection or send queue too deep).
     @discardableResult
     func send(_ packet: Data, droppable: Bool) -> Bool {
-        stateLock.lock()
-        guard let c = connection else { stateLock.unlock(); return false }
-        if droppable && pendingBytes > sendBudgetBytes { stateLock.unlock(); return false }
-        pendingBytes += packet.count
-        stateLock.unlock()
         let n = packet.count
-        c.send(content: packet, completion: .contentProcessed { [weak self] _ in
+        stateLock.lock()
+        guard let client = active, !(droppable && client.pending > sendBudgetBytes) else { stateLock.unlock(); return false }
+        client.pending += n
+        stateLock.unlock()
+        client.conn.send(content: packet, completion: .contentProcessed { [weak self] _ in
             guard let self else { return }
-            self.stateLock.lock(); self.pendingBytes -= n; self.stateLock.unlock()
+            self.stateLock.lock(); client.pending -= n; self.stateLock.unlock()
         })
         return true
     }

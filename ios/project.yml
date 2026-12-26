@@ -26,7 +26,6 @@ targets:
           - UIInterfaceOrientationLandscapeRight
           - UIInterfaceOrientationPortrait
         NSCameraUsageDescription: CloudeCam streams your camera to your PC.
-        NSMicrophoneUsageDescription: CloudeCam can stream microphone audio to your PC.
         NSLocalNetworkUsageDescription: CloudeCam streams video to your PC over your local network.
         NSPhotoLibraryUsageDescription: Pick a background image for background replacement.
         NSBonjourServices:

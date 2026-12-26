@@ -72,10 +72,12 @@ final class EffectsProcessor {
         var image = CIImage(cvPixelBuffer: input)
         let extent = image.extent
 
-        if s.background != .none {
+        if s.background == .chroma {       // colour keying needs no person detection
+            image = chromaKey(image).composited(over: backdrop(s, extent: extent)).cropped(to: extent)
+        } else if s.background != .none {
             frameIndex += 1
             let stride = fps > 60 ? 4 : (fps > 30 ? 3 : 2)   // segmentation is the heaviest effect: run it less often at high fps
-            if lastMask == nil || frameIndex % stride == 0 {
+            if lastMask == nil || lastMask?.extent != extent || frameIndex % stride == 0 {
                 lastMask = personMask(for: input, extent: extent)
             }
             if let mask = lastMask {
@@ -109,6 +111,7 @@ final class EffectsProcessor {
         }
 
         guard let dst = makeBuffer(width: CVPixelBufferGetWidth(input), height: CVPixelBufferGetHeight(input)) else { return input }
+        CVBufferPropagateAttachments(input, dst)   // same colour matrix as the camera, so colours don't shift
         context.render(image, to: dst)
         return dst
     }
@@ -131,19 +134,18 @@ final class EffectsProcessor {
 
     private func composite(_ image: CIImage, mask: CIImage, settings s: EffectSettings, extent: CGRect) -> CIImage {
         switch s.background {
-        case .none:
+        case .none, .chroma:
             return image
         case .blur:
             let bg = image.clampedToExtent().applyingGaussianBlur(sigma: s.blurRadius).cropped(to: extent)
             return blendWithMask(foreground: image, background: bg, mask: mask)
         case .replace:
-            let bg = s.replacementImage.map { aspectFill($0, to: extent) } ?? CIImage(color: .black).cropped(to: extent)
-            return blendWithMask(foreground: image, background: bg, mask: mask)
-        case .chroma:
-            let bg = s.replacementImage.map { aspectFill($0, to: extent) } ?? CIImage(color: .black).cropped(to: extent)
-            let keyed = chromaKey(image)
-            return keyed.composited(over: bg).cropped(to: extent)
+            return blendWithMask(foreground: image, background: backdrop(s, extent: extent), mask: mask)
         }
+    }
+
+    private func backdrop(_ s: EffectSettings, extent: CGRect) -> CIImage {
+        s.replacementImage.map { aspectFill($0, to: extent) } ?? CIImage(color: .black).cropped(to: extent)
     }
 
     private func blendWithMask(foreground: CIImage, background: CIImage, mask: CIImage) -> CIImage {
@@ -174,10 +176,11 @@ final class EffectsProcessor {
 
     private func chromaKey(_ image: CIImage) -> CIImage {
         if chromaCube == nil { chromaCube = Self.makeChromaCube(size: 32, hueMin: 0.25, hueMax: 0.45) }
-        let f = CIFilter.colorCube()
+        let f = CIFilter.colorCubeWithColorSpace()   // the hue test is meant for ordinary (sRGB) colour values
         f.inputImage = image
         f.cubeDimension = 32
         f.cubeData = chromaCube!
+        f.colorSpace = CGColorSpace(name: CGColorSpace.sRGB)
         return f.outputImage ?? image
     }
 
@@ -236,15 +239,51 @@ enum CubeLUTParser {
             let line = raw.trimmingCharacters(in: .whitespaces)
             if line.isEmpty || line.hasPrefix("#") { continue }
             if line.hasPrefix("LUT_3D_SIZE") {
-                size = Int(line.split(separator: " ").last ?? "") ?? 0
+                size = Int(line.split(whereSeparator: \.isWhitespace).last ?? "") ?? 0
+                guard size >= 2, size <= 129 else { return nil }
                 values.reserveCapacity(size * size * size * 4)
                 continue
             }
             if line.first?.isLetter == true { continue }   // TITLE, DOMAIN_MIN, ...
-            let parts = line.split(whereSeparator: { $0 == " " || $0 == "\t" }).compactMap { Float($0) }
+            let parts = line.split(whereSeparator: \.isWhitespace).compactMap { Float($0) }
             if parts.count == 3 { values.append(contentsOf: [parts[0], parts[1], parts[2], 1]) }
         }
         guard size >= 2, values.count == size * size * size * 4 else { return nil }
+        if size > 64 {      // Core Image takes at most 64 per side; 65-point LUTs are common
+            values = shrink(values, from: size, to: 64)
+            size = 64
+        }
         return LUTData(size: size, data: values.withUnsafeBufferPointer { Data(buffer: $0) })
+    }
+
+    /// Trilinear resampling of an RGBA cube (red changes fastest).
+    private static func shrink(_ v: [Float], from n: Int, to m: Int) -> [Float] {
+        var out = [Float](repeating: 1, count: m * m * m * 4)
+        let step = Float(n - 1) / Float(m - 1)
+        func position(_ i: Int) -> (Int, Int, Float) {
+            let x = Float(i) * step
+            let lo = min(Int(x), n - 1)
+            return (lo, min(lo + 1, n - 1), x - Float(lo))
+        }
+        func mix(_ a: Float, _ b: Float, _ t: Float) -> Float { a + (b - a) * t }
+        func value(_ r: Int, _ g: Int, _ b: Int, _ c: Int) -> Float { v[(r + g * n + b * n * n) * 4 + c] }
+        for bi in 0..<m {
+            let (b0, b1, bt) = position(bi)
+            for gi in 0..<m {
+                let (g0, g1, gt) = position(gi)
+                for ri in 0..<m {
+                    let (r0, r1, rt) = position(ri)
+                    let o = (ri + gi * m + bi * m * m) * 4
+                    for c in 0..<3 {
+                        let low = mix(mix(value(r0, g0, b0, c), value(r1, g0, b0, c), rt),
+                                      mix(value(r0, g1, b0, c), value(r1, g1, b0, c), rt), gt)
+                        let high = mix(mix(value(r0, g0, b1, c), value(r1, g0, b1, c), rt),
+                                       mix(value(r0, g1, b1, c), value(r1, g1, b1, c), rt), gt)
+                        out[o + c] = mix(low, high, bt)
+                    }
+                }
+            }
+        }
+        return out
     }
 }

@@ -13,7 +13,3 @@ struct CloudeCamApp: App {
         }
     }
 }
-// build 3
-// build 4
-// build 1797799469
-// build 1797801038
